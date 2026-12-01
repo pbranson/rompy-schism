@@ -30,7 +30,6 @@ dynamic = ["version"]
 [project.optional-dependencies]
 dev = ["coverage", "mypy", "pytest", "ruff", "requests"]
 test = ["pytest", "coverage", "requests"]
-docs = ["rompy-docs @ git+https://github.com/rom-py/rompy-docs.git"]
 
 [project.entry-points."rompy.config"]
 schismcsiro = "rompy_schism.config:SchismCSIROConfig"

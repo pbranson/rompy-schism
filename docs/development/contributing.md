@@ -56,7 +56,7 @@ When changing them:
 The docs are built with [ProperDocs](https://github.com/ProperDocs/properdocs) (a maintained fork of MkDocs 1.6), Material and mkdocstrings, using the shared configuration from [rompy-docs](https://github.com/rom-py/rompy-docs):
 
 ```bash
-pip install -e ".[docs,test]"
+pip install -e ".[test]" -r requirements-docs.txt
 python -c "import tests.conftest"           # download the example data into tests/data
 tar -xzf tests/data/schism/tides/oceanum-atlas.tar.gz -C tests/data/schism/tides
 properdocs serve -f mkdocs.yml              # live preview
