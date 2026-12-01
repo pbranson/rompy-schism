@@ -1,28 +1,82 @@
-name: ci
+name: Documentation
+
 on:
-    push:
-        branches:
-            - main
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'mkdocs.yml'
+      - 'pyproject.toml'
+      - '.github/workflows/build-docs.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'mkdocs.yml'
+      - 'pyproject.toml'
+      - '.github/workflows/build-docs.yml'
+  workflow_dispatch:  # Allow manual trigger
+
 permissions:
-    contents: write
+  contents: write
+
+env:
+  PYTHON_VERSION: "3.12"
+
 jobs:
-    deploy:
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
-            - name: Configure Git Credentials
-              run: |
-                  git config user.name github-actions[bot]
-                  git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-            - uses: actions/setup-python@v5
-              with:
-                  python-version: 3.x
-            - run: echo "cache_id=$(date --utc '+%V')" >> $GITHUB_ENV
-            - uses: actions/cache@v4
-              with:
-                  key: mkdocs-material-${{ env.cache_id }}
-                  path: ~/.cache
-                  restore-keys: |
-                      mkdocs-material-
-            - run: pip install .[docs]
-            - run: mkdocs gh-deploy --force
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rompy-schism
+        uses: actions/checkout@v4
+
+      - name: Configure Git Credentials
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-docs-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-docs-
+
+      - name: Install package with docs dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docs,test]"
+
+      # The examples read data from tests/data, downloaded from rompy-test-data;
+      # the tidal atlas comes packed, and the tests unpack it when they need it,
+      # with the database.json that describes it in the layout pyTMD 3 reads
+      - name: Download the example data
+        run: |
+          python -c "import tests.conftest"
+          tar -xzf tests/data/schism/tides/oceanum-atlas.tar.gz -C tests/data/schism/tides
+          cp tests/test_data/tides/database.json tests/data/schism/tides/database.json
+
+      # The notebooks are rendered on the rompy-notebooks site; the Tutorial and
+      # Examples pages list them from the inventory that site publishes.
+      - name: Check the shared docs configuration
+        run: rompy-docs check -f mkdocs.yml
+
+      # Strict: broken links, missing API targets and failing examples fail the build
+      - name: Build documentation
+        run: properdocs build --strict -f mkdocs.yml
+
+      - name: Deploy to GitHub Pages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: properdocs gh-deploy --force -f mkdocs.yml
