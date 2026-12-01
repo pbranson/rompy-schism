@@ -4,7 +4,7 @@ You need two things: the rompy-schism Python package, which writes SCHISM worksp
 
 ## rompy-schism
 
-rompy-schism needs Python 3.10 or later. It installs [rompy](https://rom-py.github.io/rompy/), [pylib](https://github.com/wzhengui/pylibs) (SCHISM's Python library, which reads and writes meshes), [pyTMD](https://pytmd.readthedocs.io) (tidal constituents) and its other dependencies.
+rompy-schism needs Python 3.10 or later. It installs [rompy](https://rom-py.github.io/rompy/), [pylib](https://github.com/wzhengui/pylibs) (SCHISM's Python library, which reads and writes meshes), [pyTMD](https://pytmd.readthedocs.io) 3 (tidal constituents) and its other dependencies.
 
 ```bash
 pip install rompy-schism

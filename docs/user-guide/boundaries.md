@@ -67,7 +67,7 @@ Discharges follow SCHISM's sign: negative into the domain. Temperature and salin
 
 ## Tides
 
-[`TidalDataset`][rompy_schism.boundary_core.TidalDataset], in `tidal_data`, selects the tidal constituents of boundaries with type 3 or 5. They are read with [pyTMD](https://pytmd.readthedocs.io) from a tidal database: a folder with the model files and a `database.json` that says where they are and in which format. Global models such as [TPXO](https://www.tpxo.net) and [FES](https://www.aviso.altimetry.fr) work this way.
+[`TidalDataset`][rompy_schism.boundary_core.TidalDataset], in `tidal_data`, selects the tidal constituents of boundaries with type 3 or 5. They are read with [pyTMD](https://pytmd.readthedocs.io) from a tidal database: a folder with the model files and a `database.json` that says where they are and in which format. rompy-schism needs pyTMD 3, so `database.json` has the pyTMD 3 layout: the model names at the top level, each with `z`, `u` and `v` groups. Files written for pyTMD 2 (`elevation` and `current` at the top level) are not read. Global models such as [TPXO](https://www.tpxo.net) and [FES](https://www.aviso.altimetry.fr) work this way.
 
 | Field | Default | What it does |
 |---|---|---|
@@ -75,7 +75,9 @@ Discharges follow SCHISM's sign: negative into the domain. Temperature and salin
 | `constituents` | the main eight | A list, or `"major"` (M2, S2, N2, K2, K1, O1, P1, Q1) or `"all"` |
 | `nodal_corrections` | off | Correct each constituent's amplitude and phase for the 18.6-year lunar nodal cycle, for the run's dates |
 | `tidal_potential`, `cutoff_depth` | off, 50 m | Also apply the tide-generating force inside the domain, where it is deeper than `cutoff_depth`. Matters for large domains |
-| `extrapolate_tides`, `extrapolation_distance` | off, 50 km | Take the nearest wet value of the tide model for boundary nodes where it has land |
+| `tide_interpolation_method` | `bilinear` | How the constituents are interpolated to the boundary nodes. `bilinear` first fills the land cells of the tide model from the nearest wet cell, so nodes next to the coast get a value; `linear` and `nearest` do not fill. `spline` is deprecated and is read as `bilinear` |
+| `tide_inpaint_iterations` | 0 | With `bilinear`, how many smoothing iterations follow the nearest-cell fill. 0 keeps the nearest value |
+| `extrapolate_tides`, `extrapolation_distance` | off, 50 km | For boundary nodes still outside the tide model after interpolation, take the nearest value within `extrapolation_distance`. When off, such nodes raise an error. The distance also pads the area read around the boundary |
 | `mean_dynamic_topography` | 0.0 | A mean water level at the boundary, written as a constituent `z0`: a constant, or a dataset that varies along the boundary |
 
 ```python exec="on" source="above" result="text" session="bnd"

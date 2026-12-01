@@ -59,6 +59,7 @@ The docs are built with [ProperDocs](https://github.com/ProperDocs/properdocs) (
 pip install -e ".[test]" -r requirements-docs.txt
 python -c "import tests.conftest"           # download the example data into tests/data
 tar -xzf tests/data/schism/tides/oceanum-atlas.tar.gz -C tests/data/schism/tides
+cp tests/test_data/tides/database.json tests/data/schism/tides/   # the atlas described for pyTMD 3
 properdocs serve -f mkdocs.yml              # live preview
 properdocs build --strict -f mkdocs.yml     # what CI runs
 rompy-docs check -f mkdocs.yml              # compare with the shared configuration
