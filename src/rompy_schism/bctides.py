@@ -6,7 +6,7 @@ A direct implementation based on PyLibs scripts/gen_bctides.py with no fallbacks
 
 import os
 import warnings
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +14,7 @@ import pyTMD
 import pyTMD.constituents as _tmd_args
 import timescale
 import xarray as xr
+from pyTMD.io.model import load_database as _load_tide_database
 from rompy.formatting import ARROW
 from rompy.logging import get_logger
 from scipy.spatial import KDTree
@@ -23,12 +24,31 @@ logger = get_logger(__name__)
 # pyTMD 3 Dataset.tmd.interp on a regular grid accepts only these xarray methods.
 # "bilinear" is the historical default: xarray linear after a masked-cell inpaint.
 _TIDE_INTERP_METHODS = frozenset({"bilinear", "linear", "nearest"})
+# pyTMD's OTIS-type nodal corrections use the Cartwright mean longitudes and
+# no TT - UT1 offset, matching TMD 2.5; the others use ASTRO5 and TT - UT1
+# (pyTMD.compute.tide_elevations).
+_OTIS_TYPE_CORRECTIONS = frozenset({"OTIS", "ATLAS", "TMD3", "netcdf"})
 _SPLINE_INTERP_DEPRECATION = (
     "tide_interpolation_method 'spline' is deprecated and will be removed. "
     "pyTMD 3 has no spline interpolator; 'spline' uses the same coastal-fill "
     "linear path as 'bilinear'. Supported methods are 'bilinear' (default), "
     "'linear', and 'nearest'."
 )
+
+
+def databases_for_pytmd(tidal_database, extra_databases):
+    """Authored extra databases plus ``database.json`` beside the tide files.
+
+    Does not mutate ``extra_databases``. pyTMD only sees a model such as
+    ``OCEANUM-atlas`` when that JSON is on the list passed to
+    ``model(..., extra_databases=...)``.
+    """
+    found = list(extra_databases or [])
+    if tidal_database:
+        db_json = Path(tidal_database) / "database.json"
+        if db_json.exists() and db_json not in found:
+            found.append(db_json)
+    return found
 
 
 def normalize_tide_interpolation_method(method, *, stacklevel=2):
@@ -60,7 +80,7 @@ def require_inpaint_iterations(value):
 
 
 try:
-    import dask  # noqa: F401
+    import dask
 
     _OPEN_CHUNKS = "auto"
 except ImportError:  # pragma: no cover - xarray chunks need dask
@@ -95,7 +115,7 @@ class Bctides:
         sthconst=None,
         tobc=None,
         sobc=None,
-        relax=None,  # For backward compatibility
+        relax=None,  # Ignored; kept so existing callers still work
         inflow_relax=None,
         outflow_relax=None,
         eta_mean=None,
@@ -129,7 +149,11 @@ class Bctides:
         cutoff_depth : float, optional
             Cutoff depth for tidal potential, by default 50.0
         nodal_corrections : bool, optional
-            Whether to apply nodal corrections, by default True
+            Correct each constituent for the 18.6-year lunar nodal cycle at
+            the run's start, by default True. The nodal factor ``f`` and the
+            phase ``u`` go into the constituent's line in ``bctides.in``
+            (and the tidal potential); the boundary phases stay those of the
+            tide model. When False, ``f`` is 1 and ``u`` is 0.
         tide_interpolation_method : str, optional
             ``'bilinear'`` (default), ``'linear'``, or ``'nearest'``.
             ``linear`` and ``nearest`` match pyTMD 3 ``Dataset.tmd.interp``.
@@ -173,7 +197,6 @@ class Bctides:
         sthconst = sthconst or []
         tobc = tobc or [1]
         sobc = sobc or [1]
-        relax = relax or []  # Keep for backward compatibility
         inflow_relax = inflow_relax or [0.5]
         outflow_relax = outflow_relax or [0.1]
 
@@ -194,10 +217,9 @@ class Bctides:
         )
         self.extrapolate_tides = extrapolate_tides
         self.extrapolation_distance = extrapolation_distance
-        self.extra_databases = list(extra_databases or [])
+        # With database.json beside the tide files, as TidalDataset passes it
+        self.extra_databases = databases_for_pytmd(tidal_database, extra_databases)
         self.mdt = mdt
-        self._h_coeffs = {}  # Placeholder for harmonic coefficients
-        self._uv_coeffs = {}  # Placeholder for UV coefficients
 
         self.ethconst = ethconst
         self.vthconst = vthconst
@@ -205,7 +227,6 @@ class Bctides:
         self.sthconst = sthconst
         self.tobc = tobc
         self.sobc = sobc
-        self.relax = relax
         self.inflow_relax = inflow_relax
         self.outflow_relax = outflow_relax
         # Flather boundaries: mean elevation per node and mean normal velocity per
@@ -253,22 +274,57 @@ class Bctides:
         # Unique and lowercase (for pyTMD), in the order given
         self.tnames = list(dict.fromkeys(t.lower() for t in self.tnames))
 
-        # For storing tidal factors
+        # Tidal factors for the run's start, set by _get_tidal_factors
         self.amp = []
         self.freq = []
-        self.nodal = []
-        self.tear = []
         self.species = []
+        self.nodal_factor = []
+        self.nodal_phase_correction = []
+        self.earth_equil_arg = np.array([])
 
-    @property
-    def start_date(self):
-        """Get start date for tidal calculations."""
-        return self._start_time or datetime.now()
+    def _start_datetime(self):
+        """The run's start as a naive UTC ``datetime``.
+
+        ``_start_time`` is a ``datetime`` (an aware one is converted to UTC)
+        or ``[year, month, day, hour]``.
+        """
+        start = self._start_time
+        if isinstance(start, datetime):
+            if start.tzinfo is not None:
+                start = start.astimezone(timezone.utc).replace(tzinfo=None)
+            return start
+        year, month, day, hour = start
+        return datetime(int(year), int(month), int(day)) + timedelta(hours=hour)
+
+    def _nodal_corrections_type(self):
+        """pyTMD's nodal-correction scheme for ``tidal_model``.
+
+        Taken from the model's database entry the way pyTMD chooses it
+        (``pyTMD.io.model.corrections``): ``FES`` for FES-format models
+        (FES, EOT20), ``perth3`` or ``GOT`` for GOT models, and the
+        OTIS-type schemes for OTIS, ATLAS and TMD3 models. Reading the
+        entry does not need the model files.
+        """
+        extra = list(getattr(self, "extra_databases", None) or [])
+        try:
+            database = _load_tide_database(extra_databases=extra)
+            parameters = database[self.tidal_model]
+        except (KeyError, AttributeError, TypeError) as exc:
+            raise ValueError(
+                f"Tide model {self.tidal_model!r} is not in the pyTMD database "
+                f"or extra_databases; its nodal corrections are unknown"
+            ) from exc
+        model = pyTMD.io.model(verify=False).from_dict(parameters, validate=False)
+        return model.corrections
 
     def _get_tidal_factors(self):
-        """Get tidal amplitude, frequency, and species for constituents using pyTMD."""
-        if hasattr(self, "amp") and len(self.amp) > 0:
-            return
+        """Frequency, potential and nodal factors at the run's start.
+
+        Recomputed on every call from ``_start_time``, so a changed start
+        is never served stale values. ``earth_equil_arg`` is the
+        equilibrium argument V0 alone; :meth:`_constituent_factors` adds
+        the nodal phase ``u`` when ``nodal_corrections`` is set.
+        """
         if not self.tnames:
             self.amp, self.freq, self.species = [], [], []
             self.nodal_factor, self.nodal_phase_correction = [], []
@@ -277,51 +333,62 @@ class Bctides:
         logger.info(
             f"{ARROW} Computing tidal factors for {len(self.tnames)} constituents"
         )
-        # Use pyTMD for all calculations
-        ts = timescale.time.Timescale().from_datetime(np.datetime64(self._start_time))
-        MJD = ts.MJD
-        # Astronomical longitudes
-        if self.tidal_model.startswith("FES"):
-            # FES models use ASTRO5 method
-            s, h, p, n, pp = pyTMD.astro.mean_longitudes(MJD, method="ASTRO5")
-            u, f = _tmd_args.nodal_modulation(n, p, self.tnames, corrections="FES")
-            freq = _tmd_args.frequency(self.tnames, corrections="FES")
+        corrections = self._nodal_corrections_type()
+        start = np.datetime64(self._start_datetime(), "ns")
+        ts = timescale.time.Timescale().from_datetime(np.atleast_1d(start))
+        # As pyTMD.compute does: TT - UT1 for all but the OTIS-type models
+        if corrections in _OTIS_TYPE_CORRECTIONS:
+            deltat = np.zeros_like(ts.tt_ut1)
         else:
-            # Other models use ASTRO2 method
-            s, h, p, n, pp = pyTMD.astro.mean_longitudes(MJD, method="Cartwright")
-            u, f = _tmd_args.nodal_modulation(n, p, self.tnames, corrections="OTIS")
-            freq = _tmd_args.frequency(self.tnames, corrections="OTIS")
+            deltat = ts.tt_ut1
+        # u (radians), f, and the equilibrium argument V0 (degrees)
+        u, f, v0 = _tmd_args.arguments(
+            ts.MJD, self.tnames, deltat=deltat, corrections=corrections
+        )
+        freq = _tmd_args.frequency(self.tnames, corrections=corrections)
 
-        # Nodal corrections (u: phase, f: factor), one value per constituent.
-        # pyTMD 3 returns a 0-d array for a single constituent; reshape keeps
-        # indexing by constituent valid (same fix as upstream main).
-        u = np.asarray(u).reshape(-1)
-        f = np.asarray(f).reshape(-1)
-        u_deg = np.rad2deg(u)
+        # One value per constituent: arguments returns (time, constituent)
+        u_deg = np.rad2deg(np.asarray(u, dtype=float).reshape(-1))
+        f = np.asarray(f, dtype=float).reshape(-1)
+        v0 = np.mod(np.asarray(v0, dtype=float).reshape(-1), 360.0)
+        freq = np.asarray(freq, dtype=float).reshape(-1)
 
-        # Earth equilibrium argument
-        hour = 24.0 * np.mod(MJD, 1)
-        tau = 15.0 * hour - s + h
-        k = 90.0 + np.zeros_like(MJD)
-        fargs = np.c_[tau, s, h, p, n, pp, k]
-        coef = _tmd_args.coefficients_table(self.tnames)
-        G = np.mod(np.dot(fargs, coef), 360.0)
-
-        # Compose info
-        self.amp = []
-        self.freq = []
-        self.nodal_factor = []
-        self.nodal_phase_correction = []
-        self.species = []
-        for c, constituent in enumerate(self.tnames):
+        self.amp, self.species = [], []
+        for constituent in self.tnames:
             params = _tmd_args._constituent_parameters(constituent)
-            self.amp.append(params[0])
-            self.freq.append(freq[c])
-            self.nodal_factor.append(f[c])
-            self.nodal_phase_correction.append(u_deg[c])
+            self.amp.append(params[0])  # equilibrium tide amplitude (m)
             self.species.append(params[4])
-        # Store earth equilibrium argument for each constituent
-        self.earth_equil_arg = G[0, :]
+        self.freq = list(freq)
+        self.nodal_factor = list(f)
+        self.nodal_phase_correction = list(u_deg)
+        self.earth_equil_arg = v0
+
+    def _constituent_factors(self):
+        """Nodal factor and argument written for each constituent.
+
+        SCHISM forces each boundary node with
+        ``ff * amp * cos(omega * t + face - phase)``, ``face`` being the
+        argument here and ``phase`` the tide model's phase at that node.
+        The nodal phase ``u`` therefore belongs in ``face`` only: adding
+        it to the node phases as well cancels it (issue #34).
+
+        Returns
+        -------
+        nodal_factor : np.ndarray
+            ``f``, or 1 without nodal corrections.
+        argument : np.ndarray
+            ``V0 + u`` in degrees, or ``V0`` without nodal corrections.
+        """
+        v0 = np.asarray(self.earth_equil_arg, dtype=float)
+        if self.nodal_corrections:
+            factor = np.asarray(self.nodal_factor, dtype=float)
+            argument = np.mod(
+                v0 + np.asarray(self.nodal_phase_correction, dtype=float), 360.0
+            )
+        else:
+            factor = np.ones(len(self.tnames))
+            argument = np.mod(v0, 360.0)
+        return factor, argument
 
     def _interpolate_tidal_data(self, lons, lats, constituents, data_type="h"):
         """
@@ -768,27 +835,15 @@ class Bctides:
 
     def _write_bctides_file(self, output_file, h_by_boundary, uv_by_boundary):
         """Write ``bctides.in``. Harmonics are already interpolated."""
-        # Keep cached astronomical factors unchanged so repeated writes do not
-        # accumulate phase corrections.
+        nodal_factor, argument = self._constituent_factors()
         if self.nodal_corrections:
-            nodal_factor = self.nodal_factor
-            earth_equil_arg = np.mod(
-                self.earth_equil_arg + self.nodal_phase_correction, 360.0
+            logger.info(
+                "Applying nodal corrections (f, u) to the constituent arguments"
             )
-        else:
-            nodal_factor = [1.0] * len(self.tnames)
-            earth_equil_arg = self.earth_equil_arg
         with open(output_file, "w") as f:
-            # Write header with date information
-            if isinstance(self._start_time, datetime):
-                f.write(
-                    f"!{self._start_time.month:02d}/{self._start_time.day:02d}/{self._start_time.year:4d} "
-                    f"{self._start_time.hour:02d}:00:00 UTC\n"
-                )
-            else:
-                # Assume it's a list [year, month, day, hour]
-                year, month, day, hour = self._start_time
-                f.write(f"!{month:02d}/{day:02d}/{year:4d} {hour:02d}:00:00 UTC\n")
+            # Header: the run's start, which the arguments are computed for
+            start = self._start_datetime()
+            f.write(f"!{start:%m/%d/%Y %H:%M:%S} UTC\n")
 
             # Write tidal potential information
             # Use only constituents with species 0, 1, or 2 (long period, diurnal, semi-diurnal)
@@ -808,7 +863,7 @@ class Bctides:
                     f.write(f"{tname}\n")
                     f.write(
                         f"{species_type} {self.amp[i]:<.6f} {self.freq[i]:<.6e} "
-                        f"{nodal_factor[i]:.6f} {earth_equil_arg[i]:.6f}\n"
+                        f"{nodal_factor[i]:.6f} {argument[i]:.6f}\n"
                     )
             else:
                 # No earth tidal potential
@@ -829,7 +884,7 @@ class Bctides:
             # Write frequency info for each constituent
             for i, tname in enumerate(self.tnames):
                 f.write(
-                    f"{tname}\n  {self.freq[i]:<.9e} {nodal_factor[i]:7.5f} {earth_equil_arg[i]:.5f}\n"
+                    f"{tname}\n  {self.freq[i]:<.9e} {nodal_factor[i]:7.5f} {argument[i]:.5f}\n"
                 )
 
             # Open boundaries: one entry per open boundary of the mesh, in mesh order,
@@ -860,8 +915,8 @@ class Bctides:
                     # If mdt is provided, write the Z0
                     if self.mdt is not None:
                         f.write("z0\n")
-                        if isinstance(self.mdt, float):
-                            # If mdt is a single float, write it for all nodes
+                        if _is_number(self.mdt):
+                            # One value for every node
                             for n in range(num_nodes):
                                 f.write(f"{self.mdt:.6f} 0.0\n")
                         elif isinstance(self.mdt, (xr.Dataset, xr.DataArray)):
@@ -891,9 +946,11 @@ class Bctides:
                                 mdt_val = float(mdt_values[n])
                                 f.write(f"{mdt_val:.6f} 0.0\n")
                         else:
-                            # If mdt is not a float or xr.Dataset, raise an error
-                            logger.error(
-                                f"Invalid mdt type: {type(self.mdt)}. Expected float or xr.Dataset."
+                            # Writing nothing here would leave the z0 block
+                            # without values and shift the rest of the file
+                            raise TypeError(
+                                f"mdt must be a number or an xarray Dataset/DataArray, "
+                                f"not {type(self.mdt).__name__}"
                             )
 
                     logger.info(f"Processing tide for boundary {ibnd + 1}")
@@ -973,6 +1030,13 @@ class Bctides:
                         f.write(f"{_value(constants, ibnd, default)}\n")
                     if tracer_type in (1, 2, 3, 4):
                         f.write(f"{_value(nudging, ibnd, 1.0)} !nudging factor\n")
+
+
+def _is_number(value):
+    """True for a real number (not a bool), including numpy scalars."""
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    )
 
 
 def _value(values, index, default):

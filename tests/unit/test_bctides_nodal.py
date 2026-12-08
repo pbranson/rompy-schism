@@ -1,0 +1,368 @@
+"""Nodal corrections in ``bctides.in`` (issue #34).
+
+SCHISM forces a tidal boundary node with
+
+    ff * amp * cos(omega * t + face - phase)
+
+where ``ff``, ``face`` are the constituent's nodal factor and argument in the
+``nbfr`` block and ``amp``, ``phase`` the node's harmonic constants. The tests
+rebuild that series from the file and compare it with pyTMD's own prediction
+for the same harmonic constants, so the nodal factor f, the nodal phase u and
+the equilibrium argument V0 are all checked at once, independently of how
+``Bctides`` computes them.
+"""
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+import pyTMD.constituents
+import pyTMD.io  # registers the ``tmd`` xarray accessor
+import timescale
+import xarray as xr
+from pyTMD.predict.ocean_load import time_series
+
+from rompy_schism.bctides import Bctides
+from rompy_schism.boundary_core import TidalDataset
+
+TIDES_DIR = Path(__file__).resolve().parents[1] / "test_data" / "tides"
+CONSTITUENTS = ["m2", "s2", "n2", "k2", "k1", "o1", "p1", "q1", "mf", "mm", "m4"]
+OTIS_TYPE = ("OTIS", "ATLAS", "TMD3", "netcdf")
+
+
+class _Grid:
+    """Two open boundaries of 4 and 3 nodes."""
+
+    def __init__(self):
+        self.np = 7
+        self.ne = 7
+        self.nob = 2
+        self.nobn = np.array([4, 3], dtype=np.int32)
+        self.iobn = [np.arange(0, 4), np.arange(4, 7)]
+        self.x = np.linspace(145.0, 146.0, 7)
+        self.y = np.linspace(-16.0, -15.0, 7)
+
+
+def _harmonics(npts, ncons, ncols, seed):
+    """Amplitude and phase columns that differ by node and constituent."""
+    rng = np.random.default_rng(seed)
+    arr = np.empty((npts, ncons, ncols))
+    for col in range(0, ncols, 2):
+        arr[..., col] = rng.uniform(0.05, 1.0, (npts, ncons))
+        arr[..., col + 1] = rng.uniform(0.0, 360.0, (npts, ncons))
+    return arr
+
+
+def _bctides(
+    start,
+    *,
+    model="FES2014",
+    nodal=True,
+    potential=False,
+    mdt=None,
+    constituents=CONSTITUENTS,
+    flags=None,
+    tidal_database=None,
+):
+    grid = _Grid()
+    bc = Bctides(
+        hgrid=grid,
+        flags=flags or [[3, 3, 0, 0], [3, 0, 0, 0]],
+        constituents=list(constituents),
+        tidal_database=tidal_database,
+        tidal_model=model,
+        nodal_corrections=nodal,
+        tidal_potential=potential,
+        mdt=mdt,
+    )
+    bc._start_time = start
+    bc._rnday = 2.0
+    harmonics = {}
+
+    def interpolate(lons, lats, tnames, data_type):
+        ncols = 2 if data_type == "h" else 4
+        seed = 1 if data_type == "h" else 2
+        harmonics[data_type] = _harmonics(len(lons), len(tnames), ncols, seed)
+        return harmonics[data_type].copy()
+
+    bc._interpolate_tidal_data = interpolate
+    bc.harmonics = harmonics
+    return bc
+
+
+def _parse(path, ncons, nodes=(4, 3), potential=False):
+    """Read the parts of ``bctides.in`` these tests write."""
+    lines = [line.split("!")[0].strip() for line in Path(path).read_text().splitlines()]
+    out = {"header": Path(path).read_text().splitlines()[0]}
+    i = 1
+    ntip = int(lines[i].split()[0])
+    i += 1
+    out["potential"] = {}
+    for _ in range(ntip):
+        name = lines[i]
+        species, amp, freq, ff, tear = lines[i + 1].split()
+        out["potential"][name] = (
+            int(species),
+            float(amp),
+            float(freq),
+            float(ff),
+            float(tear),
+        )
+        i += 2
+    nbfr = int(lines[i])
+    i += 1
+    out["nbfr"] = {}
+    for _ in range(nbfr):
+        name = lines[i]
+        out["nbfr"][name] = tuple(float(v) for v in lines[i + 1].split())
+        i += 2
+    nope = int(lines[i])
+    i += 1
+    out["elev"], out["vel"] = [], []
+    for nnodes in nodes[:nope]:
+        flags = [int(v) for v in lines[i].split()[1:5]]
+        i += 1
+        elev, vel = {}, {}
+        if flags[0] == 3:
+            for _ in range(nbfr):
+                name = lines[i]
+                rows = [
+                    [float(v) for v in lines[i + 1 + k].split()] for k in range(nnodes)
+                ]
+                elev[name] = np.array(rows)
+                i += 1 + nnodes
+        if flags[1] == 3:
+            for _ in range(nbfr):
+                name = lines[i]
+                rows = [
+                    [float(v) for v in lines[i + 1 + k].split()] for k in range(nnodes)
+                ]
+                vel[name] = np.array(rows)
+                i += 1 + nnodes
+        out["elev"].append(elev)
+        out["vel"].append(vel)
+    return out
+
+
+def _times(start, hours=48):
+    start = np.datetime64(start.replace(tzinfo=None), "ns")
+    return start + np.arange(0, hours + 1, 3) * np.timedelta64(1, "h")
+
+
+def _schism_series(parsed, boundary, seconds):
+    """Elevation as SCHISM computes it from the file, for each node."""
+    total = 0.0
+    for name, rows in parsed["elev"][boundary].items():
+        freq, ff, face = parsed["nbfr"][name]
+        arg = freq * seconds[None, :] + np.radians(face) - np.radians(rows[:, 1:2])
+        total = total + ff * rows[:, 0:1] * np.cos(arg)
+    return total
+
+
+def _reference_series(amp, pha, times, corrections):
+    """pyTMD's prediction, with f, u and V0 evaluated at each time."""
+    ts = timescale.time.Timescale().from_datetime(times)
+    deltat = np.zeros_like(ts.tt_ut1) if corrections in OTIS_TYPE else ts.tt_ut1
+    pu, pf, G = pyTMD.constituents.arguments(
+        ts.MJD, CONSTITUENTS, deltat=deltat, corrections=corrections
+    )
+    theta = np.radians(G) + pu  # (time, constituent)
+    lag = np.radians(pha)  # (node, constituent)
+    return np.einsum(
+        "nc,tc,ntc->nt", amp, pf, np.cos(theta[None, :, :] - lag[:, None, :])
+    )
+
+
+SCHEMES = [
+    ("FES2014", "FES"),
+    ("EOT20", "FES"),
+    ("GOT4.10", "perth3"),
+    ("GOT4.10_nc", "GOT"),
+    ("TPXO10-atlas-v2-nc", "ATLAS"),
+    ("CATS2008", "OTIS"),
+]
+STARTS = [datetime(2018, 1, 1), datetime(2027, 6, 1, 6, 30)]
+
+
+@pytest.mark.parametrize("model,corrections", SCHEMES)
+@pytest.mark.parametrize("start", STARTS, ids=lambda d: d.strftime("%Y%m%d%H%M"))
+def test_boundary_elevation_matches_pytmd(tmp_path, model, corrections, start):
+    """The elevation SCHISM builds from bctides.in is pyTMD's prediction."""
+    bc = _bctides(start, model=model)
+    assert bc._nodal_corrections_type() == corrections
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+
+    times = _times(start)
+    seconds = (times - times[0]) / np.timedelta64(1, "s")
+    schism = _schism_series(parsed, 0, seconds.astype(float))
+    h = bc.harmonics["h"][:4]
+    reference = _reference_series(h[..., 0], h[..., 1], times, corrections)
+    # Within a two-day run only the slow drift of f and u separates the two
+    assert np.max(np.abs(schism - reference)) < 2e-3 * h[..., 0].sum(axis=1).max()
+
+
+@pytest.mark.parametrize(
+    "model,corrections", [s for s in SCHEMES if s[1] not in OTIS_TYPE]
+)
+def test_reference_is_pytmd_time_series(model, corrections):
+    """The reference above reproduces pyTMD.predict for FES and GOT models.
+
+    For OTIS-type models pyTMD predicts with the TMD 2.5 frequency table and
+    1992 phases instead of the equilibrium argument; those frequencies are
+    rounded (M4 by 4e-7), which bctides.in does not copy.
+    """
+    start = STARTS[0]
+    h = _harmonics(3, len(CONSTITUENTS), 2, seed=3)
+    times = _times(start)
+    ds = xr.Dataset(
+        {
+            c: (("node",), h[:, i, 0] * np.exp(-1j * np.radians(h[:, i, 1])))
+            for i, c in enumerate(CONSTITUENTS)
+        }
+    )
+    ts = timescale.time.Timescale().from_datetime(times)
+    predicted = time_series(ts.tide, ds, deltat=ts.tt_ut1, corrections=corrections)
+    reference = _reference_series(h[..., 0], h[..., 1], times, corrections)
+    np.testing.assert_allclose(predicted.values, reference, atol=1e-9)
+
+
+def test_node_phases_are_the_tide_models(tmp_path):
+    """The nodal phase is in the argument only, never added to node phases."""
+    bc = _bctides(datetime(2018, 1, 1))
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+    h, uv = bc.harmonics["h"], bc.harmonics["uv"]
+    for i, name in enumerate(CONSTITUENTS):
+        rows = np.vstack([parsed["elev"][0][name], parsed["elev"][1][name]])
+        np.testing.assert_allclose(rows[:, 0], h[:, i, 0], atol=1e-6)
+        np.testing.assert_allclose(rows[:, 1], h[:, i, 1] % 360.0, atol=1e-6)
+        vel = parsed["vel"][0][name]
+        np.testing.assert_allclose(vel[:, [0, 2]], uv[:, i, [0, 2]], atol=1e-6)
+        np.testing.assert_allclose(vel[:, [1, 3]], uv[:, i, [1, 3]] % 360.0, atol=1e-6)
+
+
+def test_nodal_correction_is_in_the_argument(tmp_path):
+    """With corrections the nbfr line has f and V0 + u; without, 1 and V0."""
+    start = datetime(2018, 1, 1)
+    ts = timescale.time.Timescale().from_datetime(
+        np.atleast_1d(np.datetime64(start, "ns"))
+    )
+    pu, pf, G = pyTMD.constituents.arguments(
+        ts.MJD, CONSTITUENTS, deltat=ts.tt_ut1, corrections="FES"
+    )
+    u = np.degrees(np.ravel(pu))
+    for nodal in (True, False):
+        bc = _bctides(start, nodal=nodal)
+        bc.write_bctides(tmp_path / "bctides.in")
+        parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+        for i, name in enumerate(CONSTITUENTS):
+            _, ff, face = parsed["nbfr"][name]
+            want_f = np.ravel(pf)[i] if nodal else 1.0
+            want = np.ravel(G)[i] + (u[i] if nodal else 0.0)
+            assert ff == pytest.approx(want_f, abs=1e-5)
+            assert ((face - want + 180.0) % 360.0) - 180.0 == pytest.approx(
+                0.0, abs=1e-4
+            )
+
+
+def test_tidal_potential_has_the_same_factors(tmp_path):
+    """The tidal potential lines carry the constituent's f and argument."""
+    bc = _bctides(datetime(2018, 1, 1), potential=True)
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+    # M4 is species 4, which SCHISM's potential does not take
+    assert set(parsed["potential"]) == set(CONSTITUENTS) - {"m4"}
+    for name, (species, amp, freq, ff, tear) in parsed["potential"].items():
+        _, nbfr_f, face = parsed["nbfr"][name]
+        assert species in (0, 1, 2)
+        assert ff == pytest.approx(nbfr_f, abs=1e-5)
+        assert tear == pytest.approx(face, abs=1e-4)
+
+
+def test_writing_twice_gives_the_same_file(tmp_path):
+    for nodal in (True, False):
+        bc = _bctides(datetime(2018, 1, 1), nodal=nodal, potential=True)
+        bc.write_bctides(tmp_path / "a.in")
+        bc.write_bctides(tmp_path / "b.in")
+        assert (tmp_path / "a.in").read_text() == (tmp_path / "b.in").read_text()
+
+
+def test_changed_start_is_not_served_stale_factors(tmp_path):
+    bc = _bctides(datetime(2018, 1, 1))
+    bc.write_bctides(tmp_path / "a.in")
+    bc._start_time = datetime(2027, 6, 1)
+    bc.write_bctides(tmp_path / "b.in")
+    fresh = _bctides(datetime(2027, 6, 1))
+    fresh.write_bctides(tmp_path / "c.in")
+    a = _parse(tmp_path / "a.in", len(CONSTITUENTS))["nbfr"]
+    b = _parse(tmp_path / "b.in", len(CONSTITUENTS))["nbfr"]
+    c = _parse(tmp_path / "c.in", len(CONSTITUENTS))["nbfr"]
+    assert b == c
+    assert a != b
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        [2027, 6, 1, 6],
+        datetime(2027, 6, 1, 6),
+        datetime(2027, 6, 1, 16, tzinfo=timezone(timedelta(hours=10))),
+    ],
+    ids=["list", "naive", "aware"],
+)
+def test_start_time_forms(tmp_path, start):
+    """A list, a naive UTC datetime and an aware datetime are the same start."""
+    bc = _bctides(start)
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+    assert parsed["header"] == "!06/01/2027 06:00:00 UTC"
+    ref = _bctides(datetime(2027, 6, 1, 6))
+    ref.write_bctides(tmp_path / "ref.in")
+    assert parsed["nbfr"] == _parse(tmp_path / "ref.in", len(CONSTITUENTS))["nbfr"]
+
+
+def test_header_has_minutes(tmp_path):
+    bc = _bctides(datetime(2027, 6, 1, 6, 30))
+    bc.write_bctides(tmp_path / "bctides.in")
+    header = (tmp_path / "bctides.in").read_text().splitlines()[0]
+    assert header == "!06/01/2027 06:30:00 UTC"
+
+
+@pytest.mark.parametrize("mdt", [0, 0.25, np.float32(0.5)])
+def test_mdt_number(tmp_path, mdt):
+    """Any real number is a constant z0 at every node."""
+    bc = _bctides(datetime(2018, 1, 1), mdt=mdt, constituents=["m2"])
+    bc.write_bctides(tmp_path / "bctides.in")
+    lines = (tmp_path / "bctides.in").read_text().splitlines()
+    start = lines.index("z0", lines.index("2 !nope"))
+    assert lines[start + 1 : start + 5] == [f"{float(mdt):.6f} 0.0"] * 4
+    assert lines[start + 5] == "m2"
+
+
+def test_mdt_of_another_type_is_an_error(tmp_path):
+    """An unusable mdt raises instead of writing a z0 block with no values."""
+    bc = _bctides(datetime(2018, 1, 1), mdt="0.25", constituents=["m2"])
+    out = tmp_path / "bctides.in"
+    with pytest.raises(TypeError, match="mdt must be"):
+        bc.write_bctides(out)
+    assert not out.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_nodal_scheme_from_database_beside_tide_files():
+    """A model listed only in tidal_database/database.json is found."""
+    bc = _bctides(datetime(2018, 1, 1), model="OCEANUM-atlas", tidal_database=TIDES_DIR)
+    assert bc._nodal_corrections_type() == "ATLAS"
+
+
+def test_unknown_tide_model_is_an_error():
+    bc = _bctides(datetime(2018, 1, 1), model="NO-SUCH-MODEL")
+    with pytest.raises(ValueError, match="NO-SUCH-MODEL"):
+        bc._get_tidal_factors()
+
+
+def test_tidal_dataset_applies_nodal_corrections_by_default():
+    assert TidalDataset().nodal_corrections is True
+    assert TidalDataset().get(grid=None)["nodal_corrections"] is True
