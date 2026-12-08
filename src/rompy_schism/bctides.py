@@ -350,20 +350,20 @@ class Bctides:
         else:
             deltat = ts.tt_ut1
 
-        # pyTMD's prediction for unit harmonics 1 and -i (phase 0 and 90°)
-        unit = xr.Dataset(
-            {c: ("unit", np.array([1.0 + 0.0j, -1.0j])) for c in self.tnames}
+        # pyTMD's prediction for unit harmonics 1 and -i (phase 0 and 90°).
+        # One call: constituent i has them at points 2i and 2i+1, and is
+        # zero at the others, so each point holds one constituent's tide.
+        ncons = len(self.tnames)
+        unit = np.zeros((ncons, 2 * ncons), dtype=complex)
+        unit[np.arange(ncons), 2 * np.arange(ncons)] = 1.0
+        unit[np.arange(ncons), 2 * np.arange(ncons) + 1] = -1.0j
+        harmonics = xr.Dataset(
+            {c: ("unit", unit[i]) for i, c in enumerate(self.tnames)}
         )
-        predicted = np.stack(
-            [
-                np.asarray(
-                    unit[[c]].tmd.predict(
-                        ts.tide, deltat=deltat, corrections=corrections
-                    )
-                ).reshape(2)
-                for c in self.tnames
-            ]
+        predicted = harmonics.tmd.predict(
+            ts.tide, deltat=deltat, corrections=corrections
         )
+        predicted = np.asarray(predicted.transpose("unit", ...)).reshape(ncons, 2)
         f = np.hypot(predicted[:, 0], predicted[:, 1])
         theta = np.rad2deg(np.arctan2(predicted[:, 1], predicted[:, 0]))
         # The nodal phase u in that angle, to leave out without corrections
