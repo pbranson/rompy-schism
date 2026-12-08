@@ -80,7 +80,7 @@ def require_inpaint_iterations(value):
 
 
 try:
-    import dask
+    import dask  # noqa: F401
 
     _OPEN_CHUNKS = "auto"
 except ImportError:  # pragma: no cover - xarray chunks need dask
@@ -274,7 +274,12 @@ class Bctides:
         # Unique and lowercase (for pyTMD), in the order given
         self.tnames = list(dict.fromkeys(t.lower() for t in self.tnames))
 
-        # Tidal factors for the run's start, set by _get_tidal_factors
+        # Tidal factors for the run's start, set by _get_tidal_factors:
+        # nodal_factor (f), nodal_phase_correction (u, degrees) and
+        # earth_equil_arg, the constituent's angle at the start without u
+        # (degrees; pyTMD's TMD-table angle for OTIS-type models). What is
+        # written is earth_equil_arg + u, or earth_equil_arg alone without
+        # nodal corrections; none of them is changed by write_bctides.
         self.amp = []
         self.freq = []
         self.species = []
@@ -294,7 +299,7 @@ class Bctides:
                 start = start.astimezone(timezone.utc).replace(tzinfo=None)
             return start
         year, month, day, hour = start
-        return datetime(int(year), int(month), int(day)) + timedelta(hours=hour)
+        return datetime(int(year), int(month), int(day)) + timedelta(hours=float(hour))
 
     def _nodal_corrections_type(self):
         """pyTMD's nodal-correction scheme for ``tidal_model``.
@@ -310,12 +315,35 @@ class Bctides:
             database = _load_tide_database(extra_databases=extra)
             parameters = database[self.tidal_model]
         except (KeyError, AttributeError, TypeError) as exc:
-            raise ValueError(
-                f"Tide model {self.tidal_model!r} is not in the pyTMD database "
-                f"or extra_databases; its nodal corrections are unknown"
-            ) from exc
+            if self._needs_tidal_harmonics():
+                raise ValueError(
+                    f"Tide model {self.tidal_model!r} is not in the pyTMD "
+                    f"database or extra_databases; its nodal corrections are "
+                    f"unknown"
+                ) from exc
+            # No boundary reads the model, so only its kind is needed (for
+            # the tidal potential and the nbfr lines): guess it from the name
+            corrections = (
+                "FES"
+                if str(self.tidal_model).upper().startswith(("FES", "EOT"))
+                else "OTIS"
+            )
+            logger.warning(
+                "Tide model %r is not in the pyTMD database or extra_databases; "
+                "using %s nodal corrections for it",
+                self.tidal_model,
+                corrections,
+            )
+            return corrections
         model = pyTMD.io.model(verify=False).from_dict(parameters, validate=False)
         return model.corrections
+
+    def _needs_tidal_harmonics(self):
+        """True when an open boundary takes harmonics from the tide model."""
+        return any(
+            flags[0] in (3, 5) or flags[1] in (3, 5, -5)
+            for flags in (getattr(self, "flags", None) or [])
+        )
 
     def _get_tidal_factors(self):
         """Frequency, potential and nodal factors at the run's start.
@@ -367,21 +395,39 @@ class Bctides:
         f = np.hypot(predicted[:, 0], predicted[:, 1])
         theta = np.rad2deg(np.arctan2(predicted[:, 1], predicted[:, 0]))
         # The nodal phase u in that angle, to leave out without corrections
-        u, _, _ = _tmd_args.arguments(
+        u, _, v0 = _tmd_args.arguments(
             ts.MJD, self.tnames, deltat=deltat, corrections=corrections
         )
         u_deg = np.rad2deg(np.asarray(u, dtype=float).reshape(-1))
 
-        self.amp, self.species, freq = [], [], []
+        self.amp, self.species, table_freq = [], [], []
         for constituent in self.tnames:
             params = _tmd_args._constituent_parameters(constituent)
             self.amp.append(params[0])  # equilibrium tide amplitude (m)
             self.species.append(params[4])
-            freq.append(params[2])  # TMD table frequency (rad/s)
-        # The rate at which pyTMD's prediction advances the angle
-        if corrections not in _OTIS_TYPE_CORRECTIONS:
-            freq = _tmd_args.frequency(self.tnames, corrections=corrections)
-        self.freq = [float(x) for x in np.asarray(freq, dtype=float).reshape(-1)]
+            table_freq.append(float(np.ravel(params[2])[0]))  # TMD table (rad/s)
+        table_freq = np.asarray(table_freq)
+        # The rate at which pyTMD's prediction advances the angle: the TMD
+        # table for OTIS-type models, the astronomical frequency otherwise
+        freq = np.asarray(
+            _tmd_args.frequency(self.tnames, corrections=corrections), dtype=float
+        ).reshape(-1)
+        if corrections in _OTIS_TYPE_CORRECTIONS:
+            # The TMD table has no frequency or 1992 phase for some
+            # constituents (S1, M3, EPS2, LAMBDA2, R2, MKS2, S4); pyTMD's
+            # OTIS-type prediction holds them still. Use the equilibrium
+            # argument and the astronomical frequency for those.
+            missing = table_freq == 0.0
+            if missing.any():
+                logger.info(
+                    "Constituents without a TMD frequency, given the "
+                    "equilibrium argument: %s",
+                    ", ".join(np.asarray(self.tnames)[missing]),
+                )
+                v0 = np.asarray(v0, dtype=float).reshape(-1)
+                theta = np.where(missing, v0 + u_deg, theta)
+            freq = np.where(missing, freq, table_freq)
+        self.freq = [float(x) for x in freq]
         self.nodal_factor = [float(x) for x in f]
         self.nodal_phase_correction = [float(x) for x in u_deg]
         self.earth_equil_arg = np.mod(theta - u_deg, 360.0)
@@ -945,9 +991,10 @@ class Bctides:
                                 f.write(f"{self.mdt:.6f} 0.0\n")
                         elif isinstance(self.mdt, (xr.Dataset, xr.DataArray)):
                             # Use a KDTree to efficiently find the closest mdt point for each boundary node
-                            mdt_lons = self.mdt.x.values
-                            mdt_lats = self.mdt.y.values
-                            mdt_values = self.mdt.values
+                            mdt = _mdt_values(self.mdt)
+                            mdt_lons = np.ravel(mdt.x.values)
+                            mdt_lats = np.ravel(mdt.y.values)
+                            mdt_values = np.ravel(mdt.values)
                             # Filter any NaN values in mdt
                             valid_mask = ~np.isnan(mdt_values)
                             mdt_lons = mdt_lons[valid_mask]
@@ -1054,6 +1101,29 @@ class Bctides:
                         f.write(f"{_value(constants, ibnd, default)}\n")
                     if tracer_type in (1, 2, 3, 4):
                         f.write(f"{_value(nudging, ibnd, 1.0)} !nudging factor\n")
+
+
+def _mdt_values(mdt):
+    """The mean dynamic topography as a DataArray of points with x and y.
+
+    ``TidalDataset`` passes a ``DataBoundary`` selection, a Dataset: its one
+    data variable is the topography.
+    """
+    if isinstance(mdt, xr.Dataset):
+        names = list(mdt.data_vars)
+        if len(names) != 1:
+            raise ValueError(
+                "mean dynamic topography must have exactly one data variable, "
+                f"not {names}; select it with the DataBoundary's variables"
+            )
+        mdt = mdt[names[0]]
+    mdt = mdt.squeeze(drop=True)
+    if mdt.x.shape != mdt.shape or mdt.y.shape != mdt.shape:
+        raise ValueError(
+            "mean dynamic topography must be one value per point with x and y "
+            f"coordinates; it has dimensions {dict(mdt.sizes)}"
+        )
+    return mdt
 
 
 def _is_number(value):

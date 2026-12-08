@@ -13,6 +13,7 @@ once, against pyTMD's conventions for each kind of tide model.
 """
 
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -32,14 +33,14 @@ OTIS_TYPE = ("OTIS", "ATLAS", "TMD3", "netcdf")
 
 
 class _Grid:
-    """Two open boundaries of 4 and 3 nodes."""
+    """Open boundaries of 4 and 3 nodes, unless other sizes are given."""
 
-    def __init__(self):
-        self.np = 7
-        self.ne = 7
-        self.nob = 2
-        self.nobn = np.array([4, 3], dtype=np.int32)
-        self.iobn = [np.arange(0, 4), np.arange(4, 7)]
+    def __init__(self, sizes=(4, 3)):
+        self.np = self.ne = 7
+        self.nob = len(sizes)
+        self.nobn = np.array(sizes, dtype=np.int32)
+        ends = np.cumsum((0, *sizes))
+        self.iobn = [np.arange(a, b) for a, b in pairwise(ends)]
         self.x = np.linspace(145.0, 146.0, 7)
         self.y = np.linspace(-16.0, -15.0, 7)
 
@@ -64,8 +65,9 @@ def _bctides(
     constituents=CONSTITUENTS,
     flags=None,
     tidal_database=None,
+    sizes=(4, 3),
 ):
-    grid = _Grid()
+    grid = _Grid(sizes)
     bc = Bctides(
         hgrid=grid,
         flags=flags or [[3, 3, 0, 0], [3, 0, 0, 0]],
@@ -371,3 +373,95 @@ def test_unknown_tide_model_is_an_error():
 def test_tidal_dataset_applies_nodal_corrections_by_default():
     assert TidalDataset().nodal_corrections is True
     assert TidalDataset().get(grid=None)["nodal_corrections"] is True
+
+
+def test_otis_constituents_missing_from_the_tmd_table(tmp_path):
+    """S1 (TPXO has it) gets its real frequency and equilibrium argument.
+
+    The TMD table has no frequency for S1, so pyTMD's OTIS-type prediction
+    holds it still; bctides.in must not force it as a constant.
+    """
+    start = datetime(2018, 1, 1)
+    bc = _bctides(start, model="TPXO10-atlas-v2-nc", constituents=["m2", "s1"])
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", 2)
+    ts = timescale.time.Timescale().from_datetime(
+        np.atleast_1d(np.datetime64(start, "ns"))
+    )
+    pu, pf, G = pyTMD.constituents.arguments(
+        ts.MJD, ["m2", "s1"], deltat=0.0, corrections="ATLAS"
+    )
+    freq, ff, face = parsed["nbfr"]["s1"]
+    want_freq = np.ravel(pyTMD.constituents.frequency(["s1"], corrections="ATLAS"))[0]
+    assert freq == pytest.approx(want_freq, rel=1e-6)
+    assert freq == pytest.approx(2 * np.pi / 86400.0, rel=1e-6)
+    want = np.ravel(G)[1] + np.degrees(np.ravel(pu)[1])
+    assert ((face - want + 180.0) % 360.0) - 180.0 == pytest.approx(0.0, abs=1e-4)
+    assert ff == pytest.approx(np.ravel(pf)[1], abs=1e-5)
+    # M2 keeps the TMD table frequency
+    omega = pyTMD.constituents._constituent_parameters(["m2"])[2]
+    assert parsed["nbfr"]["m2"][0] == pytest.approx(np.ravel(omega)[0], rel=1e-9)
+
+
+def test_unlisted_model_without_tidal_boundaries(tmp_path):
+    """Only the tidal potential: an unlisted model warns and still writes."""
+    bc = _bctides(
+        datetime(2018, 1, 1),
+        model="MY-REGIONAL",
+        potential=True,
+        flags=[[4, 0, 0, 0], [4, 0, 0, 0]],
+        constituents=["m2", "k1"],
+    )
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", 2)
+    assert set(parsed["nbfr"]) == {"m2", "k1"}
+    assert set(parsed["potential"]) == {"m2", "k1"}
+    assert bc._nodal_corrections_type() == "OTIS"
+
+
+def test_start_time_list_of_numpy_integers(tmp_path):
+    bc = _bctides(list(np.array([2027, 6, 1, 6])))
+    bc.write_bctides(tmp_path / "bctides.in")
+    header = (tmp_path / "bctides.in").read_text().splitlines()[0]
+    assert header == "!06/01/2027 06:00:00 UTC"
+
+
+def test_boundary_of_one_node(tmp_path):
+    """A one-node tidal boundary is written (squeeze made it 1-D)."""
+    bc = _bctides(datetime(2018, 1, 1), sizes=(1, 3), constituents=["m2", "s2"])
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", 2, nodes=(1, 3))
+    assert parsed["elev"][0]["m2"].shape == (1, 2)
+    assert parsed["vel"][0]["m2"].shape == (1, 4)
+    assert parsed["elev"][1]["s2"].shape == (3, 2)
+
+
+def _mdt_dataset(variables=("mdt",)):
+    """A DataBoundary-like selection: points along ``site`` with x and y."""
+    grid = _Grid()
+    values = np.arange(7, dtype=float) / 10.0
+    return xr.Dataset(
+        {name: ("site", values + i) for i, name in enumerate(variables)},
+        coords={"x": ("site", grid.x), "y": ("site", grid.y)},
+    )
+
+
+@pytest.mark.parametrize("as_dataset", [True, False])
+def test_mdt_from_a_dataset_or_dataarray(tmp_path, as_dataset):
+    """The topography at the nearest point is written for each node."""
+    mdt = _mdt_dataset()
+    if not as_dataset:
+        mdt = mdt["mdt"]
+    bc = _bctides(datetime(2018, 1, 1), mdt=mdt, constituents=["m2"])
+    bc.write_bctides(tmp_path / "bctides.in")
+    lines = (tmp_path / "bctides.in").read_text().splitlines()
+    start = lines.index("z0", lines.index("2 !nope"))
+    assert lines[start + 1 : start + 5] == [f"{v / 10:.6f} 0.0" for v in range(4)]
+
+
+def test_mdt_dataset_with_several_variables_is_an_error(tmp_path):
+    bc = _bctides(
+        datetime(2018, 1, 1), mdt=_mdt_dataset(("mdt", "other")), constituents=["m2"]
+    )
+    with pytest.raises(ValueError, match="exactly one data variable"):
+        bc.write_bctides(tmp_path / "bctides.in")
