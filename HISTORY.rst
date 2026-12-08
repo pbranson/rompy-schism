@@ -43,6 +43,7 @@ New Features
 
 Bug Fixes
 ---------
+* Nodal phase corrections are now applied only to the Earth equilibrium argument in ``bctides.in``, not to elevation or velocity phase lags, where they previously cancelled out in SCHISM. ``TidalDataset.nodal_corrections`` now defaults to ``True``, matching the boundary factories; explicitly set it to ``False`` to disable nodal corrections (#34).
 * A grid with ``manning`` or ``rough`` friction now runs: ``opt.nchi``, which tells SCHISM which friction file to read, stayed 0 (``drag.gr3``), so SCHISM stopped with "Cannot open file drag.gr3". ``nchi`` now follows the grid's friction field when not set, and a value that does not match is an error.
 * ``wwminput.nml`` is written only when ``nml.wwminput`` is set; it was written for every run.
 * Generating a workspace a second time in the same directory no longer fails on the ``hgrid.ll`` and ``hgrid_WWM.gr3`` links ("File exists").
