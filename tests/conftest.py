@@ -30,6 +30,7 @@ from rompy_schism.vgrid import VGrid as SchismVGrid
 DATA_REPO = "rom-py/rompy-test-data"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 GITHUB_API_RELEASES = f"https://api.github.com/repos/{DATA_REPO}/releases/latest"
+DATA_REPO_GIT = f"https://github.com/{DATA_REPO}.git"
 _PYTMD3_TIDE_OVERLAY = Path(__file__).parent / "test_data" / "tides" / "database.json"
 
 # Add the tests directory to the Python path
@@ -126,6 +127,46 @@ def pytest_configure(config):
     configure_test_logging(level=log_level_str)
 
 
+def _latest_release_tag():
+    """Return the highest vX.Y.Z tag of the test data repo, read over git."""
+    out = subprocess.run(
+        ["git", "ls-remote", "--tags", "--refs", DATA_REPO_GIT],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    ).stdout
+    tags = []
+    for line in out.splitlines():
+        tag = line.split("refs/tags/")[-1]
+        parts = tag.lstrip("v").split(".")
+        if all(p.isdigit() for p in parts):
+            tags.append((tuple(int(p) for p in parts), tag))
+    if not tags:
+        raise RuntimeError(f"No release tags found in {DATA_REPO_GIT}")
+    return max(tags)[1]
+
+
+def clone_data_with_git():
+    """Fetch the test data with git, for when the GitHub REST API is unreachable.
+
+    Sandboxed and proxied environments often allow git reads of public
+    repositories but refuse unauthenticated api.github.com calls.
+    """
+    tag = _latest_release_tag()
+    print(f"Cloning test data at {tag} with git...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", tag, DATA_REPO_GIT, tmpdir],
+            check=True,
+            timeout=900,
+        )
+        if os.path.exists(DATA_DIR):
+            shutil.rmtree(DATA_DIR)
+        shutil.copytree(os.path.join(tmpdir, "data"), DATA_DIR)
+    print("Test data cloned.")
+
+
 def download_and_extract_data():
     print("Downloading test data from rompy-test-data repo...")
     # Get latest release info
@@ -162,8 +203,12 @@ if not os.path.exists(DATA_DIR) or not os.listdir(DATA_DIR):
     try:
         download_and_extract_data()
     except Exception as e:
-        print(f"Failed to download test data: {e}", file=sys.stderr)
-        sys.exit(1)
+        print(f"Failed to download test data: {e}; trying git", file=sys.stderr)
+        try:
+            clone_data_with_git()
+        except Exception as e:
+            print(f"Failed to clone test data: {e}", file=sys.stderr)
+            sys.exit(1)
 
 
 @pytest.fixture(scope="session", autouse=True)
