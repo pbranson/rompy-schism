@@ -50,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from rompy.core.boundary import DataBoundary
 from rompy.logging import get_logger
 
-from .bctides import Bctides
+from .bctides import Bctides, databases_for_pytmd
 from .bctides import (
     normalize_tide_interpolation_method as _normalize_tide_method,
 )
@@ -106,21 +106,6 @@ class TidalSpecies(IntEnum):
     SEMI_DIURNAL = 2  # Semi-diurnal
 
 
-def databases_for_pytmd(tidal_database, extra_databases) -> List[Path]:
-    """Authored extra databases plus ``database.json`` beside the tide files.
-
-    Does not mutate ``extra_databases``. pyTMD only sees a model such as
-    ``OCEANUM-atlas`` when that JSON is on the list passed to
-    ``model(..., extra_databases=...)``.
-    """
-    found = list(extra_databases or [])
-    if tidal_database:
-        db_json = Path(tidal_database) / "database.json"
-        if db_json.exists() and db_json not in found:
-            found.append(db_json)
-    return found
-
-
 class TidalDataset(BaseModel):
     """
     This class is used to define the tidal dataset to use from an available pyTMD tidal database.
@@ -165,8 +150,12 @@ class TidalDataset(BaseModel):
 
     # Nodal corrections
     nodal_corrections: bool = Field(
-        default=False,
-        description="Apply nodal corrections to tidal constituents",
+        default=True,
+        description=(
+            "Correct each constituent's amplitude (nodal factor f) and phase "
+            "(nodal angle u) for the 18.6-year lunar nodal cycle at the run's "
+            "start. Runs for real dates need this; without it, f is 1 and u is 0."
+        ),
     )
 
     tide_interpolation_method: Literal["bilinear", "linear", "nearest"] = Field(
@@ -803,7 +792,6 @@ class BoundaryHandler(BoundaryData):
             sthconst=sthconst,
             tobc=tobc,
             sobc=sobc,
-            relax=constants.get("inflow_relax", []),  # For backward compatibility
             inflow_relax=inflow_relax,
             outflow_relax=outflow_relax,
             eta_mean=eta_mean,

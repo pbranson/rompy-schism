@@ -73,7 +73,7 @@ Discharges follow SCHISM's sign: negative into the domain. Temperature and salin
 |---|---|---|
 | `tidal_database`, `tidal_model` | pyTMD's default folder, `FES2014` | The database folder and the model in it |
 | `constituents` | the main eight | A list, or `"major"` (M2, S2, N2, K2, K1, O1, P1, Q1) or `"all"` |
-| `nodal_corrections` | off | Correct each constituent's amplitude and phase for the 18.6-year lunar nodal cycle, for the run's dates |
+| `nodal_corrections` | on | Correct each constituent's amplitude and phase for the 18.6-year lunar nodal cycle at the start of the run. The correction is written in each constituent's line of `bctides.in`; the phases at the boundary nodes are those of the tide model. The correction uses pyTMD's scheme for the model (FES, GOT or OTIS type). Turn it off only for idealised runs |
 | `tidal_potential`, `cutoff_depth` | off, 50 m | Also apply the tide-generating force inside the domain, where it is deeper than `cutoff_depth`. Matters for large domains |
 | `tide_interpolation_method` | `bilinear` | How the constituents are interpolated to the boundary nodes. `bilinear` first fills the land cells of the tide model from the nearest wet cell, so nodes next to the coast get a value; `linear` and `nearest` do not fill. `spline` is deprecated and is read as `bilinear` |
 | `tide_inpaint_iterations` | 0 | With `bilinear`, how many smoothing iterations follow the nearest-cell fill. 0 keeps the nearest value |
@@ -156,6 +156,6 @@ show_bctides(OUT_DIR / "river")
 
 ## Shortcuts
 
-Functions in `rompy_schism.boundary_conditions` build a `SCHISMDataBoundaryConditions` for common setups: [`create_tidal_only_boundary_config`][rompy_schism.boundary_conditions.create_tidal_only_boundary_config], [`create_hybrid_boundary_config`][rompy_schism.boundary_conditions.create_hybrid_boundary_config] (tides plus an ocean model), [`create_river_boundary_config`][rompy_schism.boundary_conditions.create_river_boundary_config] and [`create_nested_boundary_config`][rompy_schism.boundary_conditions.create_nested_boundary_config] (velocities relaxed to a parent model). Note that their defaults differ from `TidalDataset`'s: nodal corrections and the tidal potential are on.
+Functions in `rompy_schism.boundary_conditions` build a `SCHISMDataBoundaryConditions` for common setups: [`create_tidal_only_boundary_config`][rompy_schism.boundary_conditions.create_tidal_only_boundary_config], [`create_hybrid_boundary_config`][rompy_schism.boundary_conditions.create_hybrid_boundary_config] (tides plus an ocean model), [`create_river_boundary_config`][rompy_schism.boundary_conditions.create_river_boundary_config] and [`create_nested_boundary_config`][rompy_schism.boundary_conditions.create_nested_boundary_config] (velocities relaxed to a parent model). Note that one of their defaults differs from `TidalDataset`'s: the tidal potential is on.
 
 `setup_type` (`"tidal"`, `"hybrid"`, `"river"` or `"nested"`) only adds checks for that kind of setup, such as requiring a tidal dataset; it does not change the boundaries.
