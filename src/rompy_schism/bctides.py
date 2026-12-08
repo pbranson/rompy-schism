@@ -320,10 +320,18 @@ class Bctides:
     def _get_tidal_factors(self):
         """Frequency, potential and nodal factors at the run's start.
 
-        Recomputed on every call from ``_start_time``, so a changed start
-        is never served stale values. ``earth_equil_arg`` is the
-        equilibrium argument V0 alone; :meth:`_constituent_factors` adds
-        the nodal phase ``u`` when ``nodal_corrections`` is set.
+        The nodal factor ``f`` and the constituent's angle at the start are
+        taken from pyTMD's own tide prediction (``Dataset.tmd.predict``), so
+        ``bctides.in`` follows pyTMD's conventions for the model: the
+        equilibrium argument for FES and GOT models, and the TMD frequency
+        table with 1992 phases for OTIS-type models (TPXO, CATS), as OTPS.
+        Two unit harmonics per constituent, of phase 0 and 90 degrees,
+        predict ``f cos(theta)`` and ``f sin(theta)``.
+
+        Recomputed on every call from ``_start_time``, so a changed start is
+        never served stale values. ``earth_equil_arg`` is the angle without
+        the nodal phase ``u``; :meth:`_constituent_factors` adds ``u`` when
+        ``nodal_corrections`` is set.
         """
         if not self.tnames:
             self.amp, self.freq, self.species = [], [], []
@@ -341,27 +349,42 @@ class Bctides:
             deltat = np.zeros_like(ts.tt_ut1)
         else:
             deltat = ts.tt_ut1
-        # u (radians), f, and the equilibrium argument V0 (degrees)
-        u, f, v0 = _tmd_args.arguments(
+
+        # pyTMD's prediction for unit harmonics 1 and -i (phase 0 and 90°)
+        unit = xr.Dataset(
+            {c: ("unit", np.array([1.0 + 0.0j, -1.0j])) for c in self.tnames}
+        )
+        predicted = np.stack(
+            [
+                np.asarray(
+                    unit[[c]].tmd.predict(
+                        ts.tide, deltat=deltat, corrections=corrections
+                    )
+                ).reshape(2)
+                for c in self.tnames
+            ]
+        )
+        f = np.hypot(predicted[:, 0], predicted[:, 1])
+        theta = np.rad2deg(np.arctan2(predicted[:, 1], predicted[:, 0]))
+        # The nodal phase u in that angle, to leave out without corrections
+        u, _, _ = _tmd_args.arguments(
             ts.MJD, self.tnames, deltat=deltat, corrections=corrections
         )
-        freq = _tmd_args.frequency(self.tnames, corrections=corrections)
-
-        # One value per constituent: arguments returns (time, constituent)
         u_deg = np.rad2deg(np.asarray(u, dtype=float).reshape(-1))
-        f = np.asarray(f, dtype=float).reshape(-1)
-        v0 = np.mod(np.asarray(v0, dtype=float).reshape(-1), 360.0)
-        freq = np.asarray(freq, dtype=float).reshape(-1)
 
-        self.amp, self.species = [], []
+        self.amp, self.species, freq = [], [], []
         for constituent in self.tnames:
             params = _tmd_args._constituent_parameters(constituent)
             self.amp.append(params[0])  # equilibrium tide amplitude (m)
             self.species.append(params[4])
-        self.freq = list(freq)
-        self.nodal_factor = list(f)
-        self.nodal_phase_correction = list(u_deg)
-        self.earth_equil_arg = v0
+            freq.append(params[2])  # TMD table frequency (rad/s)
+        # The rate at which pyTMD's prediction advances the angle
+        if corrections not in _OTIS_TYPE_CORRECTIONS:
+            freq = _tmd_args.frequency(self.tnames, corrections=corrections)
+        self.freq = [float(x) for x in np.asarray(freq, dtype=float).reshape(-1)]
+        self.nodal_factor = [float(x) for x in f]
+        self.nodal_phase_correction = [float(x) for x in u_deg]
+        self.earth_equil_arg = np.mod(theta - u_deg, 360.0)
 
     def _constituent_factors(self):
         """Nodal factor and argument written for each constituent.
@@ -377,7 +400,8 @@ class Bctides:
         nodal_factor : np.ndarray
             ``f``, or 1 without nodal corrections.
         argument : np.ndarray
-            ``V0 + u`` in degrees, or ``V0`` without nodal corrections.
+            pyTMD's angle at the start, ``V0 + u`` in degrees, or ``V0``
+            without nodal corrections.
         """
         v0 = np.asarray(self.earth_equil_arg, dtype=float)
         if self.nodal_corrections:

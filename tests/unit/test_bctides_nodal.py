@@ -7,9 +7,9 @@ SCHISM forces a tidal boundary node with
 where ``ff``, ``face`` are the constituent's nodal factor and argument in the
 ``nbfr`` block and ``amp``, ``phase`` the node's harmonic constants. The tests
 rebuild that series from the file and compare it with pyTMD's own prediction
-for the same harmonic constants, so the nodal factor f, the nodal phase u and
-the equilibrium argument V0 are all checked at once, independently of how
-``Bctides`` computes them.
+(``pyTMD.predict.time_series``) for the same harmonic constants, so the nodal
+factor f, the nodal phase u, the angle and the frequency are all checked at
+once, against pyTMD's conventions for each kind of tide model.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -160,18 +160,22 @@ def _schism_series(parsed, boundary, seconds):
     return total
 
 
-def _reference_series(amp, pha, times, corrections):
-    """pyTMD's prediction, with f, u and V0 evaluated at each time."""
+def _pytmd_series(amp, pha, times, corrections):
+    """pyTMD's prediction for these harmonic constants, as pyTMD.compute does.
+
+    f, u and the angle are evaluated at each time, with pyTMD's convention
+    for the scheme (the TMD table and 1992 phases for OTIS-type models).
+    """
+    ds = xr.Dataset(
+        {
+            c: (("node",), amp[:, i] * np.exp(-1j * np.radians(pha[:, i])))
+            for i, c in enumerate(CONSTITUENTS)
+        }
+    )
     ts = timescale.time.Timescale().from_datetime(times)
     deltat = np.zeros_like(ts.tt_ut1) if corrections in OTIS_TYPE else ts.tt_ut1
-    pu, pf, G = pyTMD.constituents.arguments(
-        ts.MJD, CONSTITUENTS, deltat=deltat, corrections=corrections
-    )
-    theta = np.radians(G) + pu  # (time, constituent)
-    lag = np.radians(pha)  # (node, constituent)
-    return np.einsum(
-        "nc,tc,ntc->nt", amp, pf, np.cos(theta[None, :, :] - lag[:, None, :])
-    )
+    predicted = time_series(ts.tide, ds, deltat=deltat, corrections=corrections)
+    return predicted.transpose("node", "time").values
 
 
 SCHEMES = [
@@ -198,34 +202,10 @@ def test_boundary_elevation_matches_pytmd(tmp_path, model, corrections, start):
     seconds = (times - times[0]) / np.timedelta64(1, "s")
     schism = _schism_series(parsed, 0, seconds.astype(float))
     h = bc.harmonics["h"][:4]
-    reference = _reference_series(h[..., 0], h[..., 1], times, corrections)
-    # Within a two-day run only the slow drift of f and u separates the two
-    assert np.max(np.abs(schism - reference)) < 2e-3 * h[..., 0].sum(axis=1).max()
-
-
-@pytest.mark.parametrize(
-    "model,corrections", [s for s in SCHEMES if s[1] not in OTIS_TYPE]
-)
-def test_reference_is_pytmd_time_series(model, corrections):
-    """The reference above reproduces pyTMD.predict for FES and GOT models.
-
-    For OTIS-type models pyTMD predicts with the TMD 2.5 frequency table and
-    1992 phases instead of the equilibrium argument; those frequencies are
-    rounded (M4 by 4e-7), which bctides.in does not copy.
-    """
-    start = STARTS[0]
-    h = _harmonics(3, len(CONSTITUENTS), 2, seed=3)
-    times = _times(start)
-    ds = xr.Dataset(
-        {
-            c: (("node",), h[:, i, 0] * np.exp(-1j * np.radians(h[:, i, 1])))
-            for i, c in enumerate(CONSTITUENTS)
-        }
-    )
-    ts = timescale.time.Timescale().from_datetime(times)
-    predicted = time_series(ts.tide, ds, deltat=ts.tt_ut1, corrections=corrections)
-    reference = _reference_series(h[..., 0], h[..., 1], times, corrections)
-    np.testing.assert_allclose(predicted.values, reference, atol=1e-9)
+    reference = _pytmd_series(h[..., 0], h[..., 1], times, corrections)
+    # SCHISM holds f and u at their start values for the whole run; within
+    # two days their drift is the only difference
+    assert np.max(np.abs(schism - reference)) < 3e-4 * h[..., 0].sum(axis=1).max()
 
 
 def test_node_phases_are_the_tide_models(tmp_path):
@@ -265,6 +245,31 @@ def test_nodal_correction_is_in_the_argument(tmp_path):
             assert ((face - want + 180.0) % 360.0) - 180.0 == pytest.approx(
                 0.0, abs=1e-4
             )
+
+
+@pytest.mark.parametrize("nodal", [True, False])
+def test_otis_models_use_the_tmd_convention(tmp_path, nodal):
+    """OTIS-type models: the TMD frequency table and 1992 phases, as OTPS."""
+    start = datetime(2027, 6, 1, 6, 30)
+    bc = _bctides(start, model="TPXO10-atlas-v2-nc", nodal=nodal)
+    bc.write_bctides(tmp_path / "bctides.in")
+    parsed = _parse(tmp_path / "bctides.in", len(CONSTITUENTS))
+    ts = timescale.time.Timescale().from_datetime(
+        np.atleast_1d(np.datetime64(start, "ns"))
+    )
+    pu, pf, _ = pyTMD.constituents.arguments(
+        ts.MJD, CONSTITUENTS, deltat=0.0, corrections="ATLAS"
+    )
+    _, phase0, omega, _, _ = pyTMD.constituents._constituent_parameters(CONSTITUENTS)
+    angle = np.degrees(86400.0 * omega * ts.tide[0] + phase0)
+    if nodal:
+        angle = angle + np.degrees(np.ravel(pu))
+    for i, name in enumerate(CONSTITUENTS):
+        freq, ff, face = parsed["nbfr"][name]
+        assert freq == pytest.approx(omega[i], rel=1e-9)
+        assert ff == pytest.approx(np.ravel(pf)[i] if nodal else 1.0, abs=1e-5)
+        diff = ((face - angle[i] + 180.0) % 360.0) - 180.0
+        assert diff == pytest.approx(0.0, abs=1e-4)
 
 
 def test_tidal_potential_has_the_same_factors(tmp_path):
