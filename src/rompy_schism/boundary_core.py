@@ -165,8 +165,8 @@ class TidalDataset(BaseModel):
 
     # Nodal corrections
     nodal_corrections: bool = Field(
-        default=False,
-        description="Apply nodal corrections to tidal constituents",
+        default=True,
+        description="Apply nodal corrections to tidal amplitude and equilibrium argument",
     )
 
     tide_interpolation_method: Literal["bilinear", "linear", "nearest"] = Field(

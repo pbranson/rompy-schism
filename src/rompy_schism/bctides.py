@@ -727,15 +727,6 @@ class Bctides:
         h_by_boundary = self._harmonics_for_open_boundaries("h")
         uv_by_boundary = self._harmonics_for_open_boundaries("uv")
 
-        if self.nodal_corrections:
-            logger.info(
-                "Applying nodal phase corrections to earth equilibrium argument"
-            )
-            self.earth_equil_arg = np.mod(
-                self.earth_equil_arg + self.nodal_phase_correction, 360.0
-            )
-        else:
-            self.nodal_factor = [1.0] * len(self.tnames)
         output_path = Path(output_file)
         temporary = output_path.with_name(output_path.name + ".tmp")
         try:
@@ -777,6 +768,16 @@ class Bctides:
 
     def _write_bctides_file(self, output_file, h_by_boundary, uv_by_boundary):
         """Write ``bctides.in``. Harmonics are already interpolated."""
+        # Keep cached astronomical factors unchanged so repeated writes do not
+        # accumulate phase corrections.
+        if self.nodal_corrections:
+            nodal_factor = self.nodal_factor
+            earth_equil_arg = np.mod(
+                self.earth_equil_arg + self.nodal_phase_correction, 360.0
+            )
+        else:
+            nodal_factor = [1.0] * len(self.tnames)
+            earth_equil_arg = self.earth_equil_arg
         with open(output_file, "w") as f:
             # Write header with date information
             if isinstance(self._start_time, datetime):
@@ -807,7 +808,7 @@ class Bctides:
                     f.write(f"{tname}\n")
                     f.write(
                         f"{species_type} {self.amp[i]:<.6f} {self.freq[i]:<.6e} "
-                        f"{self.nodal_factor[i]:.6f} {self.earth_equil_arg[i]:.6f}\n"
+                        f"{nodal_factor[i]:.6f} {earth_equil_arg[i]:.6f}\n"
                     )
             else:
                 # No earth tidal potential
@@ -828,7 +829,7 @@ class Bctides:
             # Write frequency info for each constituent
             for i, tname in enumerate(self.tnames):
                 f.write(
-                    f"{tname}\n  {self.freq[i]:<.9e} {self.nodal_factor[i]:7.5f} {self.earth_equil_arg[i]:.5f}\n"
+                    f"{tname}\n  {self.freq[i]:<.9e} {nodal_factor[i]:7.5f} {earth_equil_arg[i]:.5f}\n"
                 )
 
             # Open boundaries: one entry per open boundary of the mesh, in mesh order,
@@ -903,15 +904,9 @@ class Bctides:
                     for i, tname in enumerate(self.tnames):
                         # Interpolate tidal data for this constituent
                         try:
-                            tidal_data = all_tidal_data[:, i, :].squeeze()
-                            if self.nodal_corrections:
-                                # Apply nodal correction to phase - amplitude is applied within the code?
-                                tidal_data[:, 1] = (
-                                    tidal_data[:, 1] + self.nodal_phase_correction[i]
-                                ) % 360.0
-                            else:
-                                # If no nodal corrections, just use the phase as is
-                                tidal_data[:, 1] = tidal_data[:, 1] % 360.0
+                            # SCHISM subtracts the atlas phase lag from the
+                            # equilibrium argument, which already includes u.
+                            tidal_data = all_tidal_data[:, i, :]
 
                             # Write header for constituent
                             f.write(f"{tname}\n")
@@ -919,7 +914,7 @@ class Bctides:
                             # Write amplitude and phase for each node
                             for n in range(num_nodes):
                                 f.write(
-                                    f"{tidal_data[n, 0]:8.6f} {tidal_data[n, 1]:.6f}\n"
+                                    f"{tidal_data[n, 0]:8.6f} {tidal_data[n, 1] % 360.0:.6f}\n"
                                 )
                         except Exception as e:
                             # Log error but continue with other constituents
@@ -946,26 +941,14 @@ class Bctides:
                         # Write header for constituent first
                         f.write(f"{tname}\n")
 
-                        vel_data = all_vel_data[:, i, :].squeeze()
-
-                        if self.nodal_corrections:
-                            # Apply nodal correction to phase for u and v components
-                            vel_data[:, 1] = (
-                                vel_data[:, 1] + self.nodal_phase_correction[i]
-                            ) % 360.0
-                            vel_data[:, 3] = (
-                                vel_data[:, 3] + self.nodal_phase_correction[i]
-                            ) % 360.0
-                        else:
-                            # If no nodal corrections, just use the phases as is
-                            vel_data[:, 1] = vel_data[:, 1] % 360.0
-                            vel_data[:, 3] = vel_data[:, 3] % 360.0
+                        # As for elevation, retain the atlas phase lags.
+                        vel_data = all_vel_data[:, i, :]
 
                         # Write u/v amplitude and phase for each node
                         for n in range(num_nodes):
                             f.write(
-                                f"{vel_data[n, 0]:8.6f} {vel_data[n, 1]:.6f} "
-                                f"{vel_data[n, 2]:8.6f} {vel_data[n, 3]:.6f}\n"
+                                f"{vel_data[n, 0]:8.6f} {vel_data[n, 1] % 360.0:.6f} "
+                                f"{vel_data[n, 2]:8.6f} {vel_data[n, 3] % 360.0:.6f}\n"
                             )
                 if vel_type == -1:
                     # Flather: mean elevation per node, mean normal velocity per level
