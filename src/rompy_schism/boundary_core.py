@@ -229,7 +229,7 @@ class TidalDataset(BaseModel):
             )
             selection = self.mean_dynamic_topography._sel_boundary(grid)
             # One variable, the topography: the one named in variables, or
-            # the selection's only data variable
+            # the selection's only data variable (a GeoTIFF's band_data)
             names = list(self.mean_dynamic_topography.variables) or list(
                 selection.data_vars
             )
@@ -238,7 +238,8 @@ class TidalDataset(BaseModel):
                     "mean_dynamic_topography must read one variable; set its "
                     f"variables to the topography's name (it has {names})"
                 )
-            self._mdt = selection[names[0]]
+            # Without length-1 dimensions such as a GeoTIFF's band
+            self._mdt = selection[names[0]].squeeze(drop=True)
             # Always extrapolate missing MDT from nearest neighbour
             # self._mdt
 

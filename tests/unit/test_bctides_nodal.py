@@ -471,6 +471,19 @@ def test_mdt_from_a_data_boundary(tmp_path, monkeypatch, variables):
     assert lines[start + 1 : start + 5] == [f"{v / 10:.6f} 0.0" for v in range(4)]
 
 
+def test_mdt_from_a_geotiff_band(tmp_path, monkeypatch):
+    """A GeoTIFF opens as band_data with a length-1 band dimension."""
+    selection = _mdt_dataset().rename({"mdt": "band_data"})
+    selection = selection.expand_dims(band=[1])
+    mdt = _tidal_dataset_mdt(monkeypatch, selection)
+    assert mdt.dims == ("site",)
+    bc = _bctides(datetime(2018, 1, 1), mdt=mdt, constituents=["m2"])
+    bc.write_bctides(tmp_path / "bctides.in")
+    lines = (tmp_path / "bctides.in").read_text().splitlines()
+    start = lines.index("z0", lines.index("2 !nope"))
+    assert lines[start + 1 : start + 5] == [f"{v / 10:.6f} 0.0" for v in range(4)]
+
+
 def test_mdt_data_boundary_needs_one_variable(monkeypatch):
     with pytest.raises(ValueError, match="must read one variable"):
         _tidal_dataset_mdt(monkeypatch, _mdt_dataset(("mdt", "other")))
