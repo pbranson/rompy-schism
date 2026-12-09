@@ -95,13 +95,19 @@ def test_nodal_corrections_in_equilibrium_argument_only(tmp_path, nodal_correcti
     bctides._rnday = 2.0
     bctides.ethconst = {}
     bctides.vthconst = {}
+
     # Synthetic astronomical factors exercise nonzero u and phase wrapping.
-    bctides.amp = [0.24]
-    bctides.freq = [0.00014]
-    bctides.species = [2]
-    bctides.nodal_factor = [0.95]
-    bctides.earth_equil_arg = np.array([355.0])
-    bctides.nodal_phase_correction = [12.0]
+    # write_bctides recomputes the factors on every write, so supply them
+    # in place of the pyTMD calculation.
+    def synthetic_factors():
+        bctides.amp = [0.24]
+        bctides.freq = [0.00014]
+        bctides.species = [2]
+        bctides.nodal_factor = [0.95]
+        bctides.earth_equil_arg = np.array([355.0])
+        bctides.nodal_phase_correction = [12.0]
+
+    bctides._get_tidal_factors = synthetic_factors
     elevation = np.array([[[0.5, -15.0]], [[0.6, 45.0]]])
     velocity = np.array([[[0.1, 370.0, 0.2, -30.0]], [[0.3, 60.0, 0.4, 90.0]]])
     bctides._interpolate_tidal_data = lambda lons, lats, tnames, data_type: (
