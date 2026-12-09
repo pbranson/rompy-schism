@@ -485,8 +485,14 @@ def test_mdt_from_a_geotiff_band(tmp_path, monkeypatch):
 
 
 def test_mdt_data_boundary_needs_one_variable(monkeypatch):
-    with pytest.raises(ValueError, match="must read one variable"):
+    with pytest.raises(ValueError, match="none is named") as err:
         _tidal_dataset_mdt(monkeypatch, _mdt_dataset(("mdt", "other")))
+    assert "variables: [mdt]" in str(err.value)
+    assert "variables=['mdt']" in str(err.value)
+    with pytest.raises(ValueError, match="its variables lists 2"):
+        _tidal_dataset_mdt(
+            monkeypatch, _mdt_dataset(("mdt", "other")), variables=["mdt", "other"]
+        )
     picked = _tidal_dataset_mdt(
         monkeypatch, _mdt_dataset(("mdt", "other")), variables=["other"]
     )

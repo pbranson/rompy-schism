@@ -234,9 +234,24 @@ class TidalDataset(BaseModel):
                 selection.data_vars
             )
             if len(names) != 1:
+                named = bool(self.mean_dynamic_topography.variables)
+                found = (
+                    f"its variables lists {len(names)}: {names}"
+                    if named
+                    else f"its source {self.mean_dynamic_topography.source.uri} has "
+                    f"{len(names)} data variables and none is named: {names}"
+                )
+                example = names[0] if names else "<name>"
                 raise ValueError(
-                    "mean_dynamic_topography must read one variable; set its "
-                    f"variables to the topography's name (it has {names})"
+                    "tidal_data.mean_dynamic_topography must read exactly one "
+                    f"variable, the topography, but {found}. Name the "
+                    "topography's variable in the DataBoundary's variables. "
+                    "In YAML:\n"
+                    "  tidal_data:\n"
+                    "    mean_dynamic_topography:\n"
+                    f"      variables: [{example}]\n"
+                    "In Python:\n"
+                    f"  DataBoundary(..., variables=[{example!r}])"
                 )
             # Without length-1 dimensions such as a GeoTIFF's band
             self._mdt = selection[names[0]].squeeze(drop=True)
