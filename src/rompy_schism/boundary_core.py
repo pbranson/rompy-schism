@@ -227,7 +227,18 @@ class TidalDataset(BaseModel):
             logger.info(
                 f"Loading mean dynamic topography from {self.mean_dynamic_topography.source.uri}"
             )
-            self._mdt = self.mean_dynamic_topography._sel_boundary(grid)
+            selection = self.mean_dynamic_topography._sel_boundary(grid)
+            # One variable, the topography: the one named in variables, or
+            # the selection's only data variable
+            names = list(self.mean_dynamic_topography.variables) or list(
+                selection.data_vars
+            )
+            if len(names) != 1:
+                raise ValueError(
+                    "mean_dynamic_topography must read one variable; set its "
+                    f"variables to the topography's name (it has {names})"
+                )
+            self._mdt = selection[names[0]]
             # Always extrapolate missing MDT from nearest neighbour
             # self._mdt
 

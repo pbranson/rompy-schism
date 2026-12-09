@@ -976,12 +976,11 @@ class Bctides:
                             # One value for every node
                             for n in range(num_nodes):
                                 f.write(f"{self.mdt:.6f} 0.0\n")
-                        elif isinstance(self.mdt, (xr.Dataset, xr.DataArray)):
+                        elif isinstance(self.mdt, xr.DataArray):
                             # Use a KDTree to efficiently find the closest mdt point for each boundary node
-                            mdt = _mdt_values(self.mdt)
-                            mdt_lons = np.ravel(mdt.x.values)
-                            mdt_lats = np.ravel(mdt.y.values)
-                            mdt_values = np.ravel(mdt.values)
+                            mdt_lons = self.mdt.x.values
+                            mdt_lats = self.mdt.y.values
+                            mdt_values = self.mdt.values
                             # Filter any NaN values in mdt
                             valid_mask = ~np.isnan(mdt_values)
                             mdt_lons = mdt_lons[valid_mask]
@@ -1007,7 +1006,7 @@ class Bctides:
                             # Writing nothing here would leave the z0 block
                             # without values and shift the rest of the file
                             raise TypeError(
-                                f"mdt must be a number or an xarray Dataset/DataArray, "
+                                f"mdt must be a number or an xarray DataArray, "
                                 f"not {type(self.mdt).__name__}"
                             )
 
@@ -1088,29 +1087,6 @@ class Bctides:
                         f.write(f"{_value(constants, ibnd, default)}\n")
                     if tracer_type in (1, 2, 3, 4):
                         f.write(f"{_value(nudging, ibnd, 1.0)} !nudging factor\n")
-
-
-def _mdt_values(mdt):
-    """The mean dynamic topography as a DataArray of points with x and y.
-
-    ``TidalDataset`` passes a ``DataBoundary`` selection, a Dataset: its one
-    data variable is the topography.
-    """
-    if isinstance(mdt, xr.Dataset):
-        names = list(mdt.data_vars)
-        if len(names) != 1:
-            raise ValueError(
-                "mean dynamic topography must have exactly one data variable, "
-                f"not {names}; select it with the DataBoundary's variables"
-            )
-        mdt = mdt[names[0]]
-    mdt = mdt.squeeze(drop=True)
-    if mdt.x.shape != mdt.shape or mdt.y.shape != mdt.shape:
-        raise ValueError(
-            "mean dynamic topography must be one value per point with x and y "
-            f"coordinates; it has dimensions {dict(mdt.sizes)}"
-        )
-    return mdt
 
 
 def _is_number(value):

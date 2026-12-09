@@ -437,7 +437,7 @@ def test_boundary_of_one_node(tmp_path):
 
 
 def _mdt_dataset(variables=("mdt",)):
-    """A DataBoundary-like selection: points along ``site`` with x and y."""
+    """A DataBoundary selection: points along ``site`` with x and y."""
     grid = _Grid()
     values = np.arange(7, dtype=float) / 10.0
     return xr.Dataset(
@@ -446,12 +446,24 @@ def _mdt_dataset(variables=("mdt",)):
     )
 
 
-@pytest.mark.parametrize("as_dataset", [True, False])
-def test_mdt_from_a_dataset_or_dataarray(tmp_path, as_dataset):
-    """The topography at the nearest point is written for each node."""
-    mdt = _mdt_dataset()
-    if not as_dataset:
-        mdt = mdt["mdt"]
+def _tidal_dataset_mdt(monkeypatch, selection, variables=()):
+    """The MDT TidalDataset.get hands to Bctides for a DataBoundary."""
+    from rompy.core.boundary import DataBoundary
+    from rompy.core.source import SourceFile
+
+    monkeypatch.setattr(DataBoundary, "_sel_boundary", lambda self, grid: selection)
+    boundary = DataBoundary(
+        id="mdt", source=SourceFile(uri="mdt.nc"), variables=list(variables)
+    )
+    tides = TidalDataset(mean_dynamic_topography=boundary)
+    return tides.get(grid=None)["mean_dynamic_topography"]
+
+
+@pytest.mark.parametrize("variables", [(), ("mdt",)])
+def test_mdt_from_a_data_boundary(tmp_path, monkeypatch, variables):
+    """TidalDataset passes the topography as a DataArray; it is written."""
+    mdt = _tidal_dataset_mdt(monkeypatch, _mdt_dataset(), variables)
+    assert isinstance(mdt, xr.DataArray)
     bc = _bctides(datetime(2018, 1, 1), mdt=mdt, constituents=["m2"])
     bc.write_bctides(tmp_path / "bctides.in")
     lines = (tmp_path / "bctides.in").read_text().splitlines()
@@ -459,9 +471,16 @@ def test_mdt_from_a_dataset_or_dataarray(tmp_path, as_dataset):
     assert lines[start + 1 : start + 5] == [f"{v / 10:.6f} 0.0" for v in range(4)]
 
 
-def test_mdt_dataset_with_several_variables_is_an_error(tmp_path):
-    bc = _bctides(
-        datetime(2018, 1, 1), mdt=_mdt_dataset(("mdt", "other")), constituents=["m2"]
+def test_mdt_data_boundary_needs_one_variable(monkeypatch):
+    with pytest.raises(ValueError, match="must read one variable"):
+        _tidal_dataset_mdt(monkeypatch, _mdt_dataset(("mdt", "other")))
+    picked = _tidal_dataset_mdt(
+        monkeypatch, _mdt_dataset(("mdt", "other")), variables=["other"]
     )
-    with pytest.raises(ValueError, match="exactly one data variable"):
+    assert picked.name == "other"
+
+
+def test_mdt_dataset_passed_to_bctides_is_an_error(tmp_path):
+    bc = _bctides(datetime(2018, 1, 1), mdt=_mdt_dataset(), constituents=["m2"])
+    with pytest.raises(TypeError, match="number or an xarray DataArray"):
         bc.write_bctides(tmp_path / "bctides.in")
