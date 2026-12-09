@@ -14,7 +14,6 @@ import pyTMD
 import pyTMD.constituents as _tmd_args
 import timescale
 import xarray as xr
-from pyTMD.io.model import load_database as _load_tide_database
 from rompy.formatting import ARROW
 from rompy.logging import get_logger
 from scipy.spatial import KDTree
@@ -304,38 +303,26 @@ class Bctides:
     def _nodal_corrections_type(self):
         """pyTMD's nodal-correction scheme for ``tidal_model``.
 
-        Taken from the model's database entry the way pyTMD chooses it
-        (``pyTMD.io.model.corrections``): ``FES`` for FES-format models
-        (FES, EOT20), ``perth3`` or ``GOT`` for GOT models, and the
-        OTIS-type schemes for OTIS, ATLAS and TMD3 models. Reading the
-        entry does not need the model files.
+        ``pyTMD.io.model.corrections`` for the model's database entry, read
+        without the model files. An unlisted model is an error when a
+        boundary takes harmonics from it; otherwise (the tidal potential
+        only) pyTMD's default, ``OTIS``, is used with a warning.
         """
-        extra = list(getattr(self, "extra_databases", None) or [])
         try:
-            database = _load_tide_database(extra_databases=extra)
-            parameters = database[self.tidal_model]
-        except (KeyError, AttributeError, TypeError) as exc:
+            model = pyTMD.io.model(
+                getattr(self, "tidal_database", None),
+                extra_databases=list(getattr(self, "extra_databases", None) or []),
+                verify=False,
+            ).from_database(self.tidal_model)
+        except ValueError:
             if self._needs_tidal_harmonics():
-                raise ValueError(
-                    f"Tide model {self.tidal_model!r} is not in the pyTMD "
-                    f"database or extra_databases; its nodal corrections are "
-                    f"unknown"
-                ) from exc
-            # No boundary reads the model, so only its kind is needed (for
-            # the tidal potential and the nbfr lines): guess it from the name
-            corrections = (
-                "FES"
-                if str(self.tidal_model).upper().startswith(("FES", "EOT"))
-                else "OTIS"
-            )
+                raise
             logger.warning(
                 "Tide model %r is not in the pyTMD database or extra_databases; "
-                "using %s nodal corrections for it",
+                "using pyTMD's default OTIS nodal corrections for it",
                 self.tidal_model,
-                corrections,
             )
-            return corrections
-        model = pyTMD.io.model(verify=False).from_dict(parameters, validate=False)
+            return "OTIS"
         return model.corrections
 
     def _needs_tidal_harmonics(self):

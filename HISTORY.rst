@@ -75,7 +75,7 @@ Bug Fixes
 * A ``mean_dynamic_topography`` given as an integer is written as the constant it is. A value of another type is an error; it wrote a ``z0`` entry without values, which shifted the rest of ``bctides.in``.
 * ``Bctides`` used on its own finds a model listed in the ``database.json`` beside ``tidal_database``, as ``TidalDataset`` does.
 * For OTIS-type models, constituents the TMD frequency table lacks (S1, M3, EPS2, LAMBDA2, R2, MKS2, S4) get their astronomical frequency and equilibrium argument. pyTMD's OTIS-type prediction holds them still, which would force S1 (in TPXO9 and TPXO10) as a constant.
-* A ``tidal_model`` that is not in the pyTMD database is only an error when a boundary takes harmonics from it. Without one (for example the tidal potential only), its kind of nodal corrections is taken from its name, with a warning.
+* A ``tidal_model`` that is not in the pyTMD database is only an error when a boundary takes harmonics from it. Without one (for example the tidal potential only), pyTMD's default nodal corrections (``OTIS``) are used, with a warning.
 * A tidal boundary with a single node is written; it failed with an ``IndexError``.
 * A ``mean_dynamic_topography`` given as a ``DataBoundary`` is written: its selection is a Dataset, whose one data variable is now used. It failed in ``bctides.in``. A Dataset with several data variables is an error.
 * ``Bctides.earth_equil_arg`` is the constituent's angle at the start without the nodal phase, and is no longer changed by ``write_bctides``; it held the angle with the nodal phase after a write. The unused ``Bctides`` attributes ``start_date``, ``relax``, ``nodal`` and ``tear`` are removed; the ``relax`` argument is accepted and ignored.
