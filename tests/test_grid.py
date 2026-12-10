@@ -120,3 +120,23 @@ def test_SCHISMGrid3D(tmpdir):
 #     with open("wwmbnd_ref.gr3", "r") as f:
 #         wwmbnd_ref_lines = f.readlines()
 #     assert wwmbnd_lines == wwmbnd_ref_lines
+
+
+def test_vgrid_datablob_staged_as_vgrid_in(tmp_path):
+    """A vgrid DataBlob with any source name is staged as vgrid.in."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    vgrid_src = src_dir / "vgrid_sig5.in"
+    vgrid_src.write_text((here / "test_data/vgrid.in").read_text())
+
+    grid = SCHISMGrid(
+        hgrid=DataBlob(source=here / "test_data/hgrid.gr3"),
+        vgrid=DataBlob(source=vgrid_src),
+        drag=1,
+    )
+    staging_dir = tmp_path / "run"
+    grid.get(staging_dir)
+
+    staged = staging_dir / "vgrid.in"
+    assert staged.exists()
+    assert staged.read_text() == vgrid_src.read_text()

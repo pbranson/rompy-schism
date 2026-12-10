@@ -733,7 +733,11 @@ class SCHISMGrid(BaseGrid):
 
         # Generate vertical grid
         logger.info(f"{ARROW} Generating vertical grid configuration")
-        ret["vgrid"] = self.vgrid.get(destdir)
+        if isinstance(self.vgrid, DataBlob):
+            # A user-supplied file keeps its source name unless renamed
+            ret["vgrid"] = self.vgrid.get(destdir, name="vgrid.in")
+        else:
+            ret["vgrid"] = self.vgrid.get(destdir)
 
         # Create symlinks for special grid files
         try:
