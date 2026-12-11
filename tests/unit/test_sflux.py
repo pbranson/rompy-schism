@@ -143,7 +143,7 @@ def test_time_is_float_days_since_midnight_of_the_first_day(tmp_path, encoding):
 
 def test_two_dimensional_coordinate_variables_are_the_lon_lat(tmp_path):
     # A curvilinear grid: x and y vary along both dims. The comma-separated
-    # coordinates attribute (as in BARRA-R2 files) leaves x as a data variable.
+    # coordinates attribute leaves x as a data variable.
     j, i = np.meshgrid(np.arange(3.0), np.arange(4.0), indexing="ij")
     lon = 150.0 + 0.1 * i + 0.02 * j
     lat = -20.0 + 0.1 * j - 0.01 * i
