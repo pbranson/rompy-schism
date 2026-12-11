@@ -154,40 +154,66 @@ class SfluxSource(DataGrid):
         ds = self.source.open(
             variables=self.variables, filters=self.filter, coords=self.coords
         )
-        # Define a dictionary for potential renaming
-        rename_dict = {self.coords.y: "ny_grid", self.coords.x: "nx_grid"}
+        # Selecting the variables drops a coordinate variable that the source stores
+        # as a data variable, e.g. a 2D lon/lat its coordinates attribute does not
+        # name in a form xarray decodes. Open again with it.
+        missing = [
+            name
+            for name in (self.coords.x, self.coords.y)
+            if name not in ds.variables and name not in ds.dims
+        ]
+        if missing and self.variables:
+            ds = self.source.open(
+                variables=list(self.variables) + missing,
+                filters=self.filter,
+                coords=self.coords,
+            )
+        x, y = ds[self.coords.x], ds[self.coords.y]
+        if x.ndim == 1 and y.ndim == 1:
+            # Define a dictionary for potential renaming
+            rename_dict = {self.coords.y: "ny_grid", self.coords.x: "nx_grid"}
 
-        # Construct a valid renaming dictionary
-        valid_rename_dict = get_valid_rename_dict(ds, rename_dict)
+            # Construct a valid renaming dictionary
+            valid_rename_dict = get_valid_rename_dict(ds, rename_dict)
 
-        # Perform renaming if necessary
-        if valid_rename_dict:
-            ds = ds.rename_dims(valid_rename_dict)
+            # Perform renaming if necessary
+            if valid_rename_dict:
+                ds = ds.rename_dims(valid_rename_dict)
 
-        lon, lat = np.meshgrid(ds[self.coords.x], ds[self.coords.y])
+            lon, lat = np.meshgrid(ds[self.coords.x], ds[self.coords.y])
+        elif x.ndim == 2 and x.dims == y.dims:
+            # 2D lon/lat on the grid dims (y_dim, x_dim): use them as they are
+            y_dim, x_dim = x.dims
+            ds = ds.rename_dims(
+                get_valid_rename_dict(ds, {y_dim: "ny_grid", x_dim: "nx_grid"})
+            )
+            lon, lat = x.values, y.values
+            ds = ds.drop_vars([self.coords.x, self.coords.y])
+        else:
+            raise ValueError(
+                f"sflux coordinate variables {self.coords.x!r} and {self.coords.y!r} "
+                "must be both 1D or both 2D on the same dims; got dims "
+                f"{x.dims} and {y.dims}"
+            )
         ds["lon"] = (("ny_grid", "nx_grid"), lon)
         ds["lat"] = (("ny_grid", "nx_grid"), lat)
-        basedate = pd.to_datetime(ds.time.values[0])
+        # SCHISM reads time as days since the base_date day: it uses only the year,
+        # month and day of base_date (sflux_9c.F90, get_file_times). So base_date
+        # is midnight of the first record's day and time is float days since then.
+        basedate = pd.Timestamp(ds.time.values[0]).normalize()
         unit = f"days since {basedate.strftime('%Y-%m-%d %H:%M:%S')}"
         ds.time.attrs = {
             "long_name": "Time",
             "standard_name": "time",
-            "base_date": np.int32(
-                np.array(
-                    [
-                        basedate.year,
-                        basedate.month,
-                        basedate.day,
-                        basedate.hour,
-                        basedate.minute,
-                        basedate.second,
-                    ]
-                )
+            "base_date": np.array(
+                [basedate.year, basedate.month, basedate.day, 0], dtype="int32"
             ),
             # "units": unit,
         }
         ds.time.encoding["units"] = unit
         ds.time.encoding["calendar"] = "proleptic_gregorian"
+        ds.time.encoding["dtype"] = "float64"
+        ds.time.encoding["_FillValue"] = None
         # open bad dataset
 
         # SCHISM doesn't like scale_factor and add_offset attributes and requires Float64 values
