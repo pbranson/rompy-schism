@@ -163,6 +163,7 @@ class SfluxSource(DataGrid):
             if name not in ds.variables and name not in ds.dims
         ]
         if missing and self.variables:
+            ds.close()
             ds = self.source.open(
                 variables=list(self.variables) + missing,
                 filters=self.filter,
